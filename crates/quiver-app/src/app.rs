@@ -409,6 +409,20 @@ mod tests {
     }
 
     #[test]
+    fn adds_a_url_with_the_add_button() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "Work");
+
+        type_into(&mut runner, "Add a URL", 0, 0, "c.example");
+        click(&mut runner, "Add");
+        click(&mut runner, "Save");
+
+        let saved = last_saved(&backend);
+        assert_eq!(saved.tabs.len(), 3);
+        assert_eq!(saved.tabs[2].url.as_str(), "https://c.example/");
+    }
+
+    #[test]
     fn rejects_an_invalid_url() {
         let (mut runner, backend) = launch();
         click(&mut runner, "Work");

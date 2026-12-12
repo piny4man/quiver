@@ -70,7 +70,8 @@ impl Component for Editor {
             if raw.trim().is_empty() {
                 return;
             }
-            match draft.write().add_tab(&raw) {
+            let added = draft.write().add_tab(&raw);
+            match added {
                 Ok(()) => {
                     new_url.set(String::new());
                     error.set(None);
@@ -78,7 +79,11 @@ impl Component for Editor {
                 Err(e) => error.set(Some(e)),
             }
         };
-        let on_add_press = move |_: Event<PressEventData>| add_tab(new_url.peek().clone());
+        let on_add_press = move |_: Event<PressEventData>| {
+            // Release the read guard before add_tab clears the field.
+            let raw = new_url.peek().clone();
+            add_tab(raw);
+        };
         let on_save = {
             let edited = edited.clone();
             let on_save = self.on_save.clone();
