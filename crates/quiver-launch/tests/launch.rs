@@ -5,13 +5,24 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use quiver_core::{BrowserKind, DeviceId, LaunchTarget, TabEntry, TabSet};
-use quiver_launch::{Environment, Error, WindowWait, launch};
+use quiver_launch::{DetectedBrowser, Environment, Error, WindowWait};
 use tempfile::TempDir;
 use url::Url;
+
+/// Tests run on parallel threads. A fork in one test can inherit another
+/// test's half-written fake program, and exec of that file then fails with
+/// ETXTBSY. Writers take this lock exclusively; launches share it.
+static EXEC_LOCK: RwLock<()> = RwLock::new(());
+
+fn launch(env: &Environment, set: &TabSet) -> Result<DetectedBrowser, Error> {
+    let _shared = EXEC_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    quiver_launch::launch(env, set)
+}
 
 const URLS: [&str; 3] = [
     "https://one.example/",
@@ -56,6 +67,7 @@ impl Fixture {
             log = log.display(),
         );
         fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let _exclusive = EXEC_LOCK.write().unwrap_or_else(|e| e.into_inner());
         fs::write(path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         path.to_path_buf()

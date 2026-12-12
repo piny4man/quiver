@@ -5,6 +5,11 @@ edition.workspace = true
 
 [dependencies]
 freya.workspace = true
+quiver-core.workspace = true
+quiver-launch.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 freya-testing.workspace = true

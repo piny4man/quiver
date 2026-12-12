@@ -1,0 +1,130 @@
+//! What the GUI needs from the outside world: the store and the launcher.
+//! The window talks to a [`Backend`] so tests can swap in a fake.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use quiver_core::{NewTabSet, Store, TabSet};
+use quiver_launch::Environment;
+use tokio::runtime::Handle;
+
+pub type OpenFuture = Pin<Box<dyn Future<Output = Result<String, String>>>>;
+
+pub trait Backend {
+    /// Creates an empty set called `name`.
+    fn create(&self, name: &str) -> Result<TabSet, String>;
+    /// Persists `set` and returns the stored version.
+    fn save(&self, set: &TabSet) -> Result<TabSet, String>;
+    /// Opens `set` as given (its target decides the browser). Resolves to a
+    /// short description of the browser used.
+    fn open(&self, set: TabSet) -> OpenFuture;
+}
+
+/// The real backend: SQLite store plus the Linux launcher.
+pub struct StoreBackend {
+    runtime: Handle,
+    store: Store,
+    env: Environment,
+}
+
+impl StoreBackend {
+    pub fn new(runtime: Handle, store: Store, env: Environment) -> Self {
+        Self {
+            runtime,
+            store,
+            env,
+        }
+    }
+}
+
+impl Backend for StoreBackend {
+    fn create(&self, name: &str) -> Result<TabSet, String> {
+        let new = NewTabSet {
+            name: name.to_owned(),
+            ..NewTabSet::default()
+        };
+        self.runtime
+            .block_on(self.store.create(new))
+            .map_err(|e| e.to_string())
+    }
+
+    fn save(&self, set: &TabSet) -> Result<TabSet, String> {
+        self.runtime
+            .block_on(self.store.update(set))
+            .map_err(|e| e.to_string())
+    }
+
+    fn open(&self, set: TabSet) -> OpenFuture {
+        let env = self.env.clone();
+        // The launcher blocks while it waits for a browser window; keep that
+        // off the UI thread.
+        let task = self
+            .runtime
+            .spawn_blocking(move || quiver_launch::launch(&env, &set));
+        Box::pin(async move {
+            match task.await {
+                Ok(Ok(browser)) => Ok(browser.kind.to_string()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(format!("launcher crashed: {e}")),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use quiver_launch::WindowWait;
+
+    use super::*;
+
+    fn backend(runtime: &tokio::runtime::Runtime) -> StoreBackend {
+        let store = runtime.block_on(Store::open_in_memory()).unwrap();
+        let nowhere = PathBuf::from("/nonexistent");
+        let env = Environment {
+            home: nowhere.clone(),
+            config_home: nowhere.clone(),
+            config_dirs: vec![],
+            data_home: nowhere,
+            data_dirs: vec![],
+            path: vec![],
+            window_wait: WindowWait::Fixed(Duration::ZERO),
+        };
+        StoreBackend::new(runtime.handle().clone(), store, env)
+    }
+
+    #[test]
+    fn create_then_save_persists_changes() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = backend(&runtime);
+
+        let mut set = backend.create("Inbox").unwrap();
+        set.name = "Reading".into();
+        let saved = backend.save(&set).unwrap();
+
+        assert_eq!(saved.name, "Reading");
+        let stored = runtime.block_on(backend.store.get(set.id)).unwrap();
+        assert_eq!(stored.map(|s| s.name).as_deref(), Some("Reading"));
+    }
+
+    #[test]
+    fn open_reports_launch_errors() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = backend(&runtime);
+        let set = backend.create("Empty").unwrap();
+
+        let result = runtime.block_on(backend.open(set));
+
+        assert_eq!(result.unwrap_err(), "the tab set has no tabs");
+    }
+}

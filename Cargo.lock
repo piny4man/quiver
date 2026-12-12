@@ -3549,6 +3549,11 @@ version = "0.1.0"
 dependencies = [
  "freya",
  "freya-testing",
+ "quiver-core",
+ "quiver-launch",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]
