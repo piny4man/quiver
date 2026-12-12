@@ -1,0 +1,65 @@
+//! Opens a tab set in a browser on Linux (NUKE-256).
+//!
+//! The flow is detect → plan → run:
+//! - [`resolve`] finds the browser: the set's pinned one, else the system
+//!   default from `mimeapps.list` / `xdg-settings`. It runs on every launch,
+//!   so changing the default browser needs no Quiver config.
+//! - [`plan`] turns the browser and URLs into command lines. Brave takes one
+//!   call. Zen needs a sequence (see `docs/spikes/browser-cli.md`). Unknown
+//!   browsers fall back to `xdg-open` per URL.
+//! - [`launch`] does both and spawns the commands detached.
+
+mod desktop;
+mod env;
+mod plan;
+mod profile;
+mod resolve;
+mod run;
+
+pub use env::{Environment, WindowWait};
+pub use plan::{Plan, Step, plan};
+pub use resolve::{DetectedBrowser, resolve};
+
+use quiver_core::{BrowserKind, TabSet};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("the tab set has no tabs")]
+    EmptySet,
+    #[error("{0} is not installed (no .desktop file or binary found)")]
+    BrowserNotFound(BrowserKind),
+    #[error("{browser} has no profile {requested:?} (available: {})", available.join(", "))]
+    UnknownProfile {
+        browser: BrowserKind,
+        requested: String,
+        available: Vec<String>,
+    },
+    #[error("program {0:?} not found on PATH")]
+    ProgramNotFound(String),
+    #[error("failed to start {program:?}: {source}")]
+    Spawn {
+        program: String,
+        source: std::io::Error,
+    },
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Opens every tab of `set`, in order, in one new browser window.
+///
+/// Returns the browser that was used. Commands are spawned detached; this
+/// does not wait for the browser to exit.
+pub fn launch(env: &Environment, set: &TabSet) -> Result<DetectedBrowser> {
+    if set.tabs.is_empty() {
+        return Err(Error::EmptySet);
+    }
+    let browser = resolve(env, &set.target)?;
+    let profile = match &set.target.profile {
+        Some(requested) => profile::validate(env, &browser, requested)?,
+        None => None,
+    };
+    let urls: Vec<_> = set.tabs.iter().map(|tab| tab.url.clone()).collect();
+    let plan = plan(&browser, profile.as_deref(), &urls)?;
+    run::execute(env, &plan)?;
+    Ok(browser)
+}
