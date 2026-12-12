@@ -8,10 +8,11 @@ name = "quiver"
 path = "src/main.rs"
 
 [dependencies]
+clap.workspace = true
 quiver-core.workspace = true
 quiver-launch.workspace = true
 tokio.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-url.workspace = true
