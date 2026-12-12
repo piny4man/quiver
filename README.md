@@ -1,0 +1,59 @@
+# Quiver
+
+Quiver saves sets of browser tabs and opens each set in one new window of your default browser. It uses the browser's normal command line, with no extension.
+
+It supports Brave, Zen and Firefox on Linux, either installed normally or as a Flatpak. Other browsers fall back to `xdg-open`, which opens each URL on its own.
+
+## Install
+
+```sh
+cargo install --path crates/quiver-cli
+```
+
+## Usage
+
+```sh
+quiver add Operations https://grafana.example.com status.example.com   # https:// is added when missing
+wl-paste | quiver add Reading          # or paste a list, then press Ctrl-D
+quiver list
+quiver open Operations            # opens in the current default browser
+quiver open Operations --browser zen
+```
+
+- `quiver add` creates the set, or appends to it if it already exists.
+- With no URLs on the command line, `quiver add` reads them from stdin. URLs can be separated by spaces or newlines, and `#` starts a comment.
+- Set names are not case-sensitive.
+- Sets are stored in `$XDG_DATA_HOME/quiver/quiver.db`.
+
+Quiver finds the default browser again on every launch, so changing it needs no Quiver setting.
+
+## Hyprland
+
+Bind a set to a key:
+
+```ini
+bind = SUPER, O, exec, quiver open Operations
+```
+
+Pick a set from a menu with rofi:
+
+```ini
+bind = SUPER SHIFT, O, exec, quiver list --names | rofi -dmenu -i -p Quiver | xargs -r -d '\n' quiver open
+```
+
+Or with walker:
+
+```ini
+bind = SUPER SHIFT, O, exec, quiver list --names | walker --dmenu | xargs -r -d '\n' quiver open
+```
+
+## Zen: recommended settings
+
+Zen needs two settings to open a set in one clean window:
+
+- `zen.window-sync.enabled` set to `false` in `about:config`. Otherwise every window mirrors the same tab list.
+- Links from other apps routed to the most recent space instead of a "little window": `{"defaultRouteExternal":"most-recent-space"}` in the profile's `zen-space-routing.jsonlz4`. Otherwise the extra tabs open as pop-ups.
+
+Quiver never changes your browser profiles. Without these settings, the tabs still open, but some land in pop-up windows. See [docs/spikes/browser-cli.md](docs/spikes/browser-cli.md) for details.
+
+On Hyprland, Quiver waits until the new Zen window has focus before it adds the other tabs. Elsewhere it waits a fixed 1.5 s.
