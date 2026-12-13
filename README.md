@@ -18,10 +18,13 @@ wl-paste | quiver add Reading          # or paste a list, then press Ctrl-D
 quiver list
 quiver open Operations            # opens in the current default browser
 quiver open Operations --browser zen
+quiver capture Research           # saves the tabs of an open browser window as a new set
+quiver capture Research --browser zen --window 2
 ```
 
 - `quiver add` creates the set, or appends to it if it already exists.
 - With no URLs on the command line, `quiver add` reads them from stdin. URLs can be separated by spaces or newlines, and `#` starts a comment.
+- `quiver capture` reads the browser's own session file and never writes to it. Firefox and Zen are supported; Brave is not yet. When several windows are open it lists them: pick one with `--window <number>`. Only web and file pages are saved.
 - Set names are not case-sensitive.
 - Sets are stored in `$XDG_DATA_HOME/quiver/quiver.db`.
 

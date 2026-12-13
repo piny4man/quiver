@@ -1,11 +1,11 @@
-//! `quiver` command line: list, open and add tab sets.
+//! `quiver` command line: list, open, add and capture tab sets.
 
-use std::io::{IsTerminal, Read};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use quiver_core::{BrowserKind, NewTabSet, Store, TabEntry, TabSet};
+use quiver_core::{BrowserKind, LaunchTarget, NewTabSet, Store, TabEntry, TabSet};
 use quiver_launch::Environment;
 use url::Url;
 
@@ -39,6 +39,23 @@ enum Commands {
         name: String,
         /// URLs to append; `https://` is assumed when the scheme is missing.
         urls: Vec<String>,
+    },
+    /// Save the tabs of an open browser window as a new set. Reads the
+    /// browser's session file; Firefox and Zen are supported.
+    Capture {
+        /// Name for the new set.
+        name: String,
+        /// Read this browser instead of the system default. The set is
+        /// pinned to it.
+        #[arg(long, value_enum)]
+        browser: Option<Browser>,
+        /// Read this Firefox/Zen profile instead of the one used last. The
+        /// set is pinned to it.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Window number from the list printed when several are open.
+        #[arg(long)]
+        window: Option<usize>,
     },
 }
 
@@ -83,6 +100,18 @@ fn run(command: Commands) -> Result<()> {
             Commands::List { names } => list(&store, names).await,
             Commands::Open { name, browser } => open(&store, &name, browser).await,
             Commands::Add { name, urls } => add(&store, &name, urls).await,
+            Commands::Capture {
+                name,
+                browser,
+                profile,
+                window,
+            } => {
+                let target = LaunchTarget {
+                    browser: browser.map(BrowserKind::from),
+                    profile,
+                };
+                capture(&store, &name, target, window).await
+            }
         }
     })
 }
@@ -101,8 +130,7 @@ async fn list(store: &Store, names_only: bool) -> Result<()> {
         .max()
         .unwrap_or(0);
     for set in &sets {
-        let count = set.tabs.len();
-        let tabs = format!("{count} {}", if count == 1 { "tab" } else { "tabs" });
+        let tabs = tab_count(set.tabs.len());
         let browser = set
             .target
             .browser
@@ -167,6 +195,77 @@ async fn add(store: &Store, name: &str, args: Vec<String>) -> Result<()> {
     .map_err(|e| e.to_string())?;
     println!("{:?} now has {} tabs", saved.name, saved.tabs.len());
     Ok(())
+}
+
+async fn capture(
+    store: &Store,
+    name: &str,
+    target: LaunchTarget,
+    window: Option<usize>,
+) -> Result<()> {
+    if find(store, name).await?.is_some() {
+        return Err(format!(
+            "a set named {name:?} already exists; pick another name"
+        ));
+    }
+    let mut windows =
+        quiver_launch::capture(&Environment::from_env(), &target).map_err(|e| e.to_string())?;
+    if windows.is_empty() {
+        return Err("no open window has web pages to capture".into());
+    }
+    let number = match window {
+        Some(number) => number,
+        None if windows.len() == 1 => 1,
+        None => pick_window(&windows)?,
+    };
+    if number == 0 || number > windows.len() {
+        return Err(format!(
+            "no window {number}: {} windows are open",
+            windows.len()
+        ));
+    }
+    let picked = windows.swap_remove(number - 1);
+    let saved = store
+        .create(NewTabSet {
+            name: name.to_owned(),
+            tabs: picked.tabs,
+            target,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("{:?} now has {} tabs", saved.name, saved.tabs.len());
+    Ok(())
+}
+
+/// Lists the windows on stderr. On a terminal, asks for a number;
+/// otherwise fails with a hint to pass `--window`.
+fn pick_window(windows: &[quiver_launch::Window]) -> Result<usize> {
+    eprintln!("Open windows:");
+    for (number, window) in (1..).zip(windows) {
+        let tabs = tab_count(window.tabs.len());
+        let focused = if window.focused { "  [focused]" } else { "" };
+        eprintln!("  {number}  {} ({tabs}){focused}", window.title);
+    }
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return Err("several windows are open; pick one with --window <number>".into());
+    }
+    eprint!("Window number: ");
+    std::io::stderr().flush().ok();
+    let mut line = String::new();
+    stdin
+        .lock()
+        .read_line(&mut line)
+        .map_err(|e| format!("reading stdin: {e}"))?;
+    line.trim()
+        .parse()
+        .map_err(|_| format!("not a window number: {:?}", line.trim()))
+}
+
+/// "1 tab", "3 tabs".
+fn tab_count(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "tab" } else { "tabs" })
 }
 
 /// Whitespace-separated tokens from stdin; `#` comments out the rest of a line.

@@ -2541,6 +2541,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+
+[[package]]
 name = "malloc_buf"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3561,8 +3567,10 @@ name = "quiver-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "lz4_flex",
  "quiver-core",
  "quiver-launch",
+ "serde_json",
  "tempfile",
  "tokio",
  "url",
@@ -3586,6 +3594,7 @@ name = "quiver-launch"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "lz4_flex",
  "quiver-core",
  "serde_json",
  "tempfile",
