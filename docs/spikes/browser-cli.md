@@ -21,18 +21,28 @@ To identify the browser, resolve the `.desktop` id to its file and read `Exec=`.
 
 - Brave 1.101.63 (Chromium 159), native, `/opt/brave-bin/brave`
 - Zen 1.26b (Firefox-based), native, `/opt/zen-browser-bin/zen-bin`
-- Firefox and Flatpak browsers are not installed, so they were **not tested**.
+- Firefox Developer Edition 163.0b3, native, `/usr/lib/firefox-developer-edition/firefox` (tested 2026-12-13). It stands in for Firefox.
+- Flatpak browsers are not a requirement and were not tested.
 
 ## Adapter table (Spec v0)
 
-| | Brave / Chromium family | Zen (Firefox family) |
-|---|---|---|
-| Open a set in one new window | `brave --new-window u1 u2 u3` | Not possible in one call by default (see below). Use a sequence: `zen-bin --new-window uN`, wait for the window, then `zen-bin --new-tab u(N-1)` … `--new-tab u1`. |
-| Tab order | Kept as given, first tab active | `--new-tab` inserts at the top, so pass the URLs in reverse. |
-| Cold start vs already running | Same behaviour. When running, prints "Opening in existing browser session." and returns in ~50 ms. | Same behaviour. When running, returns in ~130 ms. |
-| Select a profile | `--profile-directory=<dir>`. Works on a running instance. **Creates the profile if it is missing**, so validate first against `Local State` → `profile.info_cache`. The directory name is not the display name (e.g. `Default` = "Personal"). | `-P <name>` or `--profile <path>`. Profiles are listed in `~/.zen/profiles.ini`. |
-| Containers / workspaces | No CLI option. | No CLI option for Zen workspaces. |
-| Noise | stderr: zygote "Broken pipe" lines. Discard stderr. | Discard stderr. |
+| | Brave / Chromium family | Zen (Firefox family) | Firefox |
+|---|---|---|---|
+| Open a set in one new window | `brave --new-window u1 u2 u3` | Not possible in one call by default (see below). Use a sequence: `zen-bin --new-window uN`, wait for the window, then `zen-bin --new-tab u(N-1)` … `--new-tab u1`. | Not possible in one call. Use a sequence: `firefox --new-window u1`, wait for the window, then `--new-tab u2` … `--new-tab uN`. |
+| Tab order | Kept as given, first tab active | `--new-tab` inserts at the top, so pass the URLs in reverse. | `--new-tab` appends at the end, so pass the URLs in order. |
+| Cold start vs already running | Same behaviour. When running, prints "Opening in existing browser session." and returns in ~50 ms. | Same behaviour. When running, returns in ~130 ms. | Same behaviour with the sequence. |
+| Select a profile | `--profile-directory=<dir>`. Works on a running instance. **Creates the profile if it is missing**, so validate first against `Local State` → `profile.info_cache`. The directory name is not the display name (e.g. `Default` = "Personal"). | `-P <name>` or `--profile <path>`. Profiles are listed in `~/.zen/profiles.ini`. | `-P <name>` or `--profile <path>`. Both work, cold and running. |
+| Containers / workspaces | No CLI option. | No CLI option for Zen workspaces. | No CLI option for containers. |
+| Noise | stderr: zygote "Broken pipe" lines. Discard stderr. | Discard stderr. | Discard stderr. |
+
+### Firefox: one URL per `--new-window`
+
+Firefox's `--new-window` takes exactly one URL. With `--new-window A B C`:
+
+- Cold start: A opens in one window, and B and C open together in a second window.
+- Already running: the same split. That is two new windows, not one.
+
+The sequence `--new-window A`, wait for the new window to be focused, then `--new-tab B` and `--new-tab C` gives one new window with A B C in order. Windows that were already open get no tabs. This holds on a cold start, with Firefox already running (two existing windows), and with `-P <name>`. Results were checked in the session file (`sessionstore-backups/recovery.jsonlz4`).
 
 ### Zen quirks (why the plain call fails)
 
@@ -56,11 +66,14 @@ zen-bin --profile P --new-tab u1         # result: Q1 Q2 Q3
 
 Tested with window u1, then `--new-tab` u3 and u2 (1.5 s sleep). The new window held only Q2 Q3 Q1, and the earlier windows were untouched. That confirms the insertion rule; the exact order above follows from it.
 
+End-to-end check, 2026-12-13, with both prefs set in a throwaway profile: cold start and already running (two marker windows) both gave one new window with A B C in order, and the marker windows were unchanged. Each Zen window also holds a hidden empty tab (`zenIsEmpty: true` in the session file); it is Zen's own and is not a tab of the set.
+
 The wait is fragile. v0 should poll for the window, with a timeout, and fall back to "open all, accept Little Zen".
 
 ## Decision
 
 - **Brave/Chromium: GO.** It is one call and fully meets the spec.
 - **Zen: GO, degraded.** v0 ships the sequenced recipe and puts the two Zen prefs on a "recommended settings" help page. Without those prefs, the set still opens, but in popups or synced windows. Do not edit user profiles.
-- **Firefox and Flatpak: untested.** Firefox should behave like Zen without the Little Zen and sync quirks. Verify it on the laptop before claiming support.
+- **Firefox: GO, sequenced.** One window needs the sequence `--new-window u1`, wait, then `--new-tab u2` … `uN` in order. A single `--new-window u1 u2 u3` call splits the set across two windows. Tested with Firefox Developer Edition.
+- **Flatpak: out of scope.** Not a requirement.
 - Detection uses mimeapps.list parsing, with `xdg-settings` as a fallback.
