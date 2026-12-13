@@ -83,8 +83,12 @@ fn installed(env: &Environment, kind: &BrowserKind) -> Option<DetectedBrowser> {
             &["zen-browser", "zen"],
         ),
         BrowserKind::Firefox => (
-            &["firefox.desktop", "org.mozilla.firefox.desktop"],
-            &["firefox"],
+            &[
+                "firefox.desktop",
+                "firefox-developer-edition.desktop",
+                "org.mozilla.firefox.desktop",
+            ],
+            &["firefox", "firefox-developer-edition"],
         ),
         BrowserKind::Other(_) => return None,
     };
@@ -113,9 +117,11 @@ pub(crate) fn identify(command: &[String]) -> Option<BrowserKind> {
                 Some(BrowserKind::Brave)
             }
             "zen" | "zen-bin" | "zen-browser" | "app.zen_browser.zen" => Some(BrowserKind::Zen),
-            "firefox" | "firefox-bin" | "firefox-esr" | "org.mozilla.firefox" => {
-                Some(BrowserKind::Firefox)
-            }
+            "firefox"
+            | "firefox-bin"
+            | "firefox-esr"
+            | "firefox-developer-edition"
+            | "org.mozilla.firefox" => Some(BrowserKind::Firefox),
             _ => None,
         }
     })

@@ -4,13 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How to wait for the first Zen window before adding the other tabs.
+/// How to wait for the first Zen or Firefox window before adding the other
+/// tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowWait {
     /// Sleep for a fixed time.
     Fixed(Duration),
-    /// Poll `hyprctl activewindow` until the focused window changes, up to
-    /// the timeout. After the timeout the launch carries on anyway.
+    /// Poll `hyprctl` until a window that did not exist before the launch
+    /// has focus, up to the timeout. If none does, or focus leaves it before
+    /// the last tab, the launch stops with [`crate::Error::IncompleteLaunch`]
+    /// and the remaining URLs are not sent.
     Hyprland { timeout: Duration },
 }
 
@@ -27,6 +30,8 @@ pub struct Environment {
     pub data_dirs: Vec<PathBuf>,
     /// `$PATH`, used to find bare program names.
     pub path: Vec<PathBuf>,
+    /// `$XDG_CURRENT_DESKTOP`, lowercased, for `<desktop>-mimeapps.list`.
+    pub desktops: Vec<String>,
     pub window_wait: WindowWait,
 }
 
@@ -54,6 +59,15 @@ impl Environment {
                 .unwrap_or_else(|| home.join(".local/share")),
             data_dirs: list("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
             path: list("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            desktops: var("XDG_CURRENT_DESKTOP")
+                .map(|v| {
+                    v.to_string_lossy()
+                        .split(':')
+                        .filter(|d| !d.is_empty())
+                        .map(str::to_lowercase)
+                        .collect()
+                })
+                .unwrap_or_default(),
             window_wait: if hyprland {
                 WindowWait::Hyprland {
                     timeout: Duration::from_secs(8),

@@ -5,7 +5,7 @@
 //!   default from `mimeapps.list` / `xdg-settings`. It runs on every launch,
 //!   so changing the default browser needs no Quiver config.
 //! - [`plan`] turns the browser and URLs into command lines. Brave takes one
-//!   call. Zen needs a sequence (see `docs/spikes/browser-cli.md`). Unknown
+//!   call. Zen and Firefox need a sequence (see `docs/spikes/browser-cli.md`). Unknown
 //!   browsers fall back to `xdg-open` per URL.
 //! - [`launch`] does both and spawns the commands detached.
 
@@ -36,6 +36,10 @@ pub enum Error {
     },
     #[error("program {0:?} not found on PATH")]
     ProgramNotFound(String),
+    #[error(
+        "opened {opened} of {total} tabs: the new browser window could not be confirmed, so the rest were not sent"
+    )]
+    IncompleteLaunch { opened: usize, total: usize },
     #[error("failed to start {program:?}: {source}")]
     Spawn {
         program: String,

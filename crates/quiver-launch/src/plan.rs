@@ -49,10 +49,24 @@ pub fn plan(browser: &DetectedBrowser, profile: Option<&str>, urls: &[Url]) -> R
             flags.push("--new-window".into());
             vec![with(&flags, &urls)]
         }
+        // Firefox's `--new-window` takes one URL and appends each
+        // `--new-tab`, so: open the first URL in a new window, wait, then
+        // add the others in order (docs/spikes/browser-cli.md).
         BrowserKind::Firefox => {
-            let mut flags = mozilla_profile;
-            flags.push("--new-window".into());
-            vec![with(&flags, &urls)]
+            let (first, rest) = urls.split_first().expect("urls is not empty");
+            let mut new_window = mozilla_profile.clone();
+            new_window.push("--new-window".into());
+            let mut steps = vec![with(&new_window, std::slice::from_ref(first))];
+            if !rest.is_empty() {
+                steps.push(Step::WaitForNewWindow);
+                let mut new_tab = mozilla_profile;
+                new_tab.push("--new-tab".into());
+                steps.extend(
+                    rest.iter()
+                        .map(|url| with(&new_tab, std::slice::from_ref(url))),
+                );
+            }
+            steps
         }
         // Zen ignores extra URLs after `--new-window` and puts each
         // `--new-tab` first, so: open the last URL in a new window, wait,
