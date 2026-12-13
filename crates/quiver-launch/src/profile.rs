@@ -2,7 +2,7 @@
 //! and Firefox/Zen open the profile manager for an unknown `-P`, so a bad
 //! name is rejected before launching.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use quiver_core::BrowserKind;
 
@@ -18,10 +18,9 @@ pub(crate) fn validate(
     browser: &DetectedBrowser,
     requested: &str,
 ) -> Result<Option<String>> {
-    let flatpak = |app: &str| browser.command.iter().any(|arg| arg == app);
     let (found, available) = match &browser.kind {
         BrowserKind::Brave => {
-            let dir = if flatpak("com.brave.Browser") {
+            let dir = if is_flatpak(browser, "com.brave.Browser") {
                 env.home.join(".var/app/com.brave.Browser/config")
             } else {
                 env.config_home.clone()
@@ -31,27 +30,12 @@ pub(crate) fn validate(
                 requested,
             )
         }
-        BrowserKind::Zen => {
-            let roots = if flatpak("app.zen_browser.zen") {
-                vec![env.home.join(".var/app/app.zen_browser.zen/.zen")]
-            } else {
-                vec![env.config_home.join("zen"), env.home.join(".zen")]
-            };
-            mozilla(roots, requested)
-        }
-        BrowserKind::Firefox => {
-            let roots = if flatpak("org.mozilla.firefox") {
-                vec![
-                    env.home
-                        .join(".var/app/org.mozilla.firefox/.mozilla/firefox"),
-                ]
-            } else {
-                vec![
-                    env.config_home.join("mozilla/firefox"),
-                    env.home.join(".mozilla/firefox"),
-                ]
-            };
-            mozilla(roots, requested)
+        BrowserKind::Zen | BrowserKind::Firefox => {
+            let names: Vec<String> = mozilla_profiles(env, browser)
+                .into_iter()
+                .map(|profile| profile.name)
+                .collect();
+            (names.iter().find(|n| *n == requested).cloned(), names)
         }
         BrowserKind::Other(_) => return Ok(None),
     };
@@ -93,24 +77,91 @@ fn brave(local_state: PathBuf, requested: &str) -> (Option<String>, Vec<String>)
     (found, available)
 }
 
-/// Firefox/Zen profile names from the first `profiles.ini` found.
-fn mozilla(roots: Vec<PathBuf>, requested: &str) -> (Option<String>, Vec<String>) {
-    let names: Vec<String> = roots
+fn is_flatpak(browser: &DetectedBrowser, app: &str) -> bool {
+    browser.command.iter().any(|arg| arg == app)
+}
+
+/// A Firefox/Zen profile from `profiles.ini`.
+#[derive(Debug, Clone)]
+pub(crate) struct MozillaProfile {
+    pub name: String,
+    pub dir: PathBuf,
+}
+
+/// Profiles from the first `profiles.ini` found for a Firefox or Zen
+/// browser. Empty for other browsers.
+pub(crate) fn mozilla_profiles(
+    env: &Environment,
+    browser: &DetectedBrowser,
+) -> Vec<MozillaProfile> {
+    let roots = match &browser.kind {
+        BrowserKind::Zen if is_flatpak(browser, "app.zen_browser.zen") => {
+            vec![env.home.join(".var/app/app.zen_browser.zen/.zen")]
+        }
+        BrowserKind::Zen => vec![env.config_home.join("zen"), env.home.join(".zen")],
+        BrowserKind::Firefox if is_flatpak(browser, "org.mozilla.firefox") => {
+            vec![
+                env.home
+                    .join(".var/app/org.mozilla.firefox/.mozilla/firefox"),
+            ]
+        }
+        BrowserKind::Firefox => vec![
+            env.config_home.join("mozilla/firefox"),
+            env.home.join(".mozilla/firefox"),
+        ],
+        _ => return Vec::new(),
+    };
+    roots
         .iter()
-        .find_map(|root| std::fs::read_to_string(root.join("profiles.ini")).ok())
-        .map(|text| {
-            let mut in_profile = false;
-            let mut names = Vec::new();
-            for line in text.lines().map(str::trim) {
-                if line.starts_with('[') {
-                    in_profile = line.starts_with("[Profile");
-                } else if in_profile && let Some(name) = line.strip_prefix("Name=") {
-                    names.push(name.to_owned());
-                }
-            }
-            names
+        .find_map(|root| {
+            let text = std::fs::read_to_string(root.join("profiles.ini")).ok()?;
+            Some(parse_profiles_ini(root, &text))
         })
-        .unwrap_or_default();
-    let found = names.iter().find(|n| *n == requested).cloned();
-    (found, names)
+        .unwrap_or_default()
+}
+
+/// `[ProfileN]` sections with their `Name`, `Path` and `IsRelative` keys.
+fn parse_profiles_ini(root: &Path, text: &str) -> Vec<MozillaProfile> {
+    #[derive(Default)]
+    struct Section {
+        name: Option<String>,
+        path: Option<String>,
+        relative: bool,
+    }
+    let mut sections: Vec<Section> = Vec::new();
+    let mut in_profile = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_profile = line.starts_with("[Profile");
+            if in_profile {
+                sections.push(Section {
+                    relative: true,
+                    ..Default::default()
+                });
+            }
+        } else if in_profile && let Some(section) = sections.last_mut() {
+            if let Some(name) = line.strip_prefix("Name=") {
+                section.name = Some(name.to_owned());
+            } else if let Some(path) = line.strip_prefix("Path=") {
+                section.path = Some(path.to_owned());
+            } else if let Some(relative) = line.strip_prefix("IsRelative=") {
+                section.relative = relative != "0";
+            }
+        }
+    }
+    sections
+        .into_iter()
+        .filter_map(|section| {
+            let path = section.path?;
+            let dir = if section.relative {
+                root.join(path)
+            } else {
+                PathBuf::from(path)
+            };
+            Some(MozillaProfile {
+                name: section.name?,
+                dir,
+            })
+        })
+        .collect()
 }

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use quiver_core::{NewTabSet, Store, TabEntry, TabSet};
+use quiver_core::{BrowserKind, NewTabSet, Store, TabEntry, TabSet};
 use tempfile::TempDir;
 use url::Url;
 
@@ -128,6 +128,43 @@ fn wait_for_lines(path: &Path, lines: usize) -> Vec<String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Writes a Zen profile `main` whose running session has these windows of
+/// `(url, title)` tabs; the last window had focus.
+fn zen_session(home: &Home, windows: &[&[(&str, &str)]]) {
+    let root = home.path(".zen");
+    fs::create_dir_all(root.join("main/sessionstore-backups")).unwrap();
+    fs::write(
+        root.join("profiles.ini"),
+        "[Profile0]\nName=main\nIsRelative=1\nPath=main\n",
+    )
+    .unwrap();
+    let windows: Vec<serde_json::Value> = windows
+        .iter()
+        .map(|tabs| {
+            let tabs: Vec<serde_json::Value> = tabs
+                .iter()
+                .map(|(url, title)| {
+                    serde_json::json!({ "entries": [{ "url": url, "title": title }], "index": 1 })
+                })
+                .collect();
+            serde_json::json!({ "tabs": tabs, "selected": 1 })
+        })
+        .collect();
+    let raw = serde_json::to_vec(&serde_json::json!({
+        "windows": windows,
+        "selectedWindow": windows.len(),
+    }))
+    .unwrap();
+    let mut bytes = b"mozLz40\0".to_vec();
+    bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&lz4_flex::block::compress(&raw));
+    fs::write(
+        root.join("main/sessionstore-backups/recovery.jsonlz4"),
+        bytes,
+    )
+    .unwrap();
 }
 
 fn stdout(out: &Output) -> String {
@@ -307,4 +344,135 @@ async fn add_without_urls_is_an_error() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("no URLs"), "{}", stderr(&out));
     assert_eq!(home.sets().await.len(), 1);
+}
+
+// --- capture ---
+
+#[tokio::test]
+async fn capture_saves_the_only_window_as_a_new_set_with_titles() {
+    let home = Home::new().await;
+    zen_session(
+        &home,
+        &[&[("https://a.example/", "A"), ("https://b.example/", "B")]],
+    );
+
+    let out = home.quiver(&["capture", "Research", "--browser", "zen"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("\"Research\" now has 2 tabs"),
+        "{}",
+        stdout(&out)
+    );
+    let sets = home.sets().await;
+    let set = sets.iter().find(|s| s.name == "Research").unwrap();
+    assert_eq!(urls(set), ["https://a.example/", "https://b.example/"]);
+    assert_eq!(set.tabs[1].title.as_deref(), Some("B"));
+    assert_eq!(set.target.browser, Some(BrowserKind::Zen));
+    assert_eq!(set.target.profile, None);
+}
+
+#[tokio::test]
+async fn capture_with_several_windows_lists_them_and_saves_nothing() {
+    let home = Home::new().await;
+    zen_session(
+        &home,
+        &[
+            &[("https://a.example/", "Alpha")],
+            &[
+                ("https://b.example/", "Beta"),
+                ("https://c.example/", "Gamma"),
+            ],
+        ],
+    );
+
+    let out = home.quiver(&["capture", "Research", "--browser", "zen"]);
+
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("1  Alpha (1 tab)"), "{err}");
+    assert!(err.contains("2  Beta (2 tabs)  [focused]"), "{err}");
+    assert!(err.contains("--window"), "{err}");
+    assert_eq!(home.sets().await.len(), 1);
+}
+
+#[tokio::test]
+async fn capture_window_flag_picks_a_window_by_number() {
+    let home = Home::new().await;
+    zen_session(
+        &home,
+        &[
+            &[("https://a.example/", "Alpha")],
+            &[
+                ("https://b.example/", "Beta"),
+                ("https://c.example/", "Gamma"),
+            ],
+        ],
+    );
+
+    let out = home.quiver(&["capture", "Research", "--browser", "zen", "--window", "2"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    let sets = home.sets().await;
+    let set = sets.iter().find(|s| s.name == "Research").unwrap();
+    assert_eq!(urls(set), ["https://b.example/", "https://c.example/"]);
+}
+
+#[tokio::test]
+async fn capture_window_flag_out_of_range_is_an_error() {
+    let home = Home::new().await;
+    zen_session(&home, &[&[("https://a.example/", "Alpha")]]);
+
+    let out = home.quiver(&["capture", "Research", "--browser", "zen", "--window", "3"]);
+
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("no window 3"), "{}", stderr(&out));
+    assert_eq!(home.sets().await.len(), 1);
+}
+
+#[tokio::test]
+async fn capture_pins_the_profile_it_read() {
+    let home = Home::new().await;
+    zen_session(&home, &[&[("https://a.example/", "A")]]);
+
+    let out = home.quiver(&[
+        "capture",
+        "Research",
+        "--browser",
+        "zen",
+        "--profile",
+        "main",
+    ]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    let sets = home.sets().await;
+    let set = sets.iter().find(|s| s.name == "Research").unwrap();
+    assert_eq!(set.target.profile.as_deref(), Some("main"));
+}
+
+#[tokio::test]
+async fn capture_into_an_existing_set_name_is_refused() {
+    let home = Home::new().await;
+    zen_session(&home, &[&[("https://a.example/", "A")]]);
+
+    let out = home.quiver(&["capture", "operations", "--browser", "zen"]);
+
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("already exists"), "{}", stderr(&out));
+    let sets = home.sets().await;
+    assert_eq!(urls(&sets[0]), URLS);
+}
+
+#[tokio::test]
+async fn capture_from_brave_explains_it_is_not_supported_yet() {
+    let home = Home::new().await;
+
+    let out = home.quiver(&["capture", "Research"]);
+
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("not supported yet"),
+        "{}",
+        stderr(&out)
+    );
 }

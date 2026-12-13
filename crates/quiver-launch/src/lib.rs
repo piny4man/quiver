@@ -8,7 +8,11 @@
 //!   call. Zen and Firefox need a sequence (see `docs/spikes/browser-cli.md`). Unknown
 //!   browsers fall back to `xdg-open` per URL.
 //! - [`launch`] does both and spawns the commands detached.
+//!
+//! [`capture`] goes the other way: it reads the windows a browser has open
+//! from its session file, so they can be saved as a set.
 
+mod capture;
 mod desktop;
 mod env;
 mod plan;
@@ -16,9 +20,12 @@ mod profile;
 mod resolve;
 mod run;
 
+pub use capture::{Window, capture};
 pub use env::{Environment, WindowWait};
 pub use plan::{Plan, Step, plan};
 pub use resolve::{DetectedBrowser, resolve};
+
+use std::path::PathBuf;
 
 use quiver_core::{BrowserKind, TabSet};
 
@@ -40,6 +47,12 @@ pub enum Error {
         "opened {opened} of {total} tabs: the new browser window could not be confirmed, so the rest were not sent"
     )]
     IncompleteLaunch { opened: usize, total: usize },
+    #[error("capturing tabs from {0} is not supported yet")]
+    CaptureUnsupported(BrowserKind),
+    #[error("{browser} has no saved session yet (it is written while the browser runs)")]
+    NoSession { browser: BrowserKind },
+    #[error("cannot read session file {}: {reason}", path.display())]
+    BadSession { path: PathBuf, reason: String },
     #[error("failed to start {program:?}: {source}")]
     Spawn {
         program: String,
