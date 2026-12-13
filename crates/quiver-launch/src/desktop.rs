@@ -11,13 +11,8 @@ const HTTPS_HANDLER: &str = "x-scheme-handler/https";
 /// Only ids with an installed desktop file are returned. Falls back to
 /// `xdg-settings get default-web-browser` when no `mimeapps.list` names one.
 pub(crate) fn default_handlers(env: &Environment) -> Vec<String> {
-    let lists = std::iter::once(env.config_home.clone())
-        .chain(env.config_dirs.iter().cloned())
-        .chain(env.application_dirs())
-        .map(|dir| dir.join("mimeapps.list"));
-
     let mut ids: Vec<String> = Vec::new();
-    for list in lists {
+    for list in mimeapps_lists(env) {
         let Ok(text) = std::fs::read_to_string(&list) else {
             continue;
         };
@@ -36,6 +31,23 @@ pub(crate) fn default_handlers(env: &Environment) -> Vec<String> {
         ids.push(id);
     }
     ids
+}
+
+/// `mimeapps.list` files in Freedesktop lookup order: in each directory,
+/// `<desktop>-mimeapps.list` for each `$XDG_CURRENT_DESKTOP` entry, then
+/// `mimeapps.list`.
+fn mimeapps_lists(env: &Environment) -> impl Iterator<Item = PathBuf> + '_ {
+    std::iter::once(env.config_home.clone())
+        .chain(env.config_dirs.iter().cloned())
+        .chain(env.application_dirs())
+        .flat_map(move |dir| {
+            env.desktops
+                .iter()
+                .map(|desktop| format!("{desktop}-mimeapps.list"))
+                .chain(std::iter::once("mimeapps.list".to_owned()))
+                .map(move |name| dir.join(name))
+                .collect::<Vec<_>>()
+        })
 }
 
 fn xdg_settings_default(env: &Environment) -> Option<String> {

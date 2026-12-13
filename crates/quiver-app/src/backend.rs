@@ -90,6 +90,7 @@ mod tests {
             data_home: nowhere,
             data_dirs: vec![],
             path: vec![],
+            desktops: vec![],
             window_wait: WindowWait::Fixed(Duration::ZERO),
         };
         StoreBackend::new(runtime.handle().clone(), store, env)

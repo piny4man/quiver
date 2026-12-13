@@ -49,6 +49,7 @@ impl Fixture {
             data_home: root.join("data"),
             data_dirs: vec![],
             path: vec![root.join("bin")],
+            desktops: vec![],
             window_wait: WindowWait::Fixed(Duration::from_millis(200)),
         };
         Self { dir, env }
@@ -66,11 +67,47 @@ impl Fixture {
             "#!/bin/sh\nf=\"{log}/$(date +%s%N)-$$\"\n{{ echo {name}; for a in \"$@\"; do echo \"$a\"; done; }} > \"$f.tmp\"\nmv \"$f.tmp\" \"$f\"\n",
             log = log.display(),
         );
+        self.script(path, &script);
+        path.to_path_buf()
+    }
+
+    /// Writes an executable shell script, under the exec lock.
+    fn script(&self, path: &Path, body: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let _exclusive = EXEC_LOCK.write().unwrap_or_else(|e| e.into_inner());
-        fs::write(path, script).unwrap();
+        fs::write(path, body).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        path.to_path_buf()
+    }
+
+    /// A fake `hyprctl` for `clients -j` and `activewindow -j`. Each state is
+    /// `(calls, clients, active)`: once `calls` browser calls are logged,
+    /// Hyprland reports those client addresses and that focused window.
+    fn hyprland(&mut self, timeout: Duration, states: &[(usize, &[&str], &str)]) {
+        let hypr = self.root().join("hypr");
+        fs::create_dir_all(&hypr).unwrap();
+        for (calls, clients, active) in states {
+            let list: Vec<String> = clients
+                .iter()
+                .map(|a| format!(r#"{{"address":"{a}"}}"#))
+                .collect();
+            fs::write(
+                hypr.join(format!("{calls}-clients")),
+                format!("[{}]", list.join(",")),
+            )
+            .unwrap();
+            fs::write(
+                hypr.join(format!("{calls}-activewindow")),
+                format!(r#"{{"address":"{active}"}}"#),
+            )
+            .unwrap();
+        }
+        let body = format!(
+            "#!/bin/sh\nn=$(ls \"{log}\" | grep -vc '\\.tmp$')\nwhile [ \"$n\" -ge 0 ]; do\n  f=\"{hypr}/$n-$1\"\n  if [ -f \"$f\" ]; then cat \"$f\"; exit 0; fi\n  n=$((n-1))\ndone\nexit 1\n",
+            log = self.root().join("log").display(),
+            hypr = hypr.display(),
+        );
+        self.script(&self.root().join("bin/hyprctl"), &body);
+        self.env.window_wait = WindowWait::Hyprland { timeout };
     }
 
     fn fake_bin(&self, name: &str) -> PathBuf {
@@ -113,6 +150,13 @@ impl Fixture {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Asserts exactly `count` calls after a short grace period.
+    fn assert_call_count(&self, count: usize) {
+        std::thread::sleep(Duration::from_millis(300));
+        let calls = self.calls(0);
+        assert_eq!(calls.len(), count, "calls: {calls:?}");
     }
 
     /// Asserts no call arrives within a short grace period.
@@ -286,8 +330,10 @@ fn zen_profile_from_profiles_ini_is_passed_with_dash_p() {
     );
 }
 
+/// Firefox's `--new-window` takes one URL: with more, the set splits over
+/// two windows. New tabs are appended, so the rest go in order.
 #[test]
-fn firefox_opens_all_urls_in_one_new_window() {
+fn firefox_opens_first_url_in_new_window_then_appends_the_rest() {
     let fx = Fixture::new();
     fx.fake_bin("firefox");
     fx.desktop("firefox.desktop", "firefox %u");
@@ -297,15 +343,198 @@ fn firefox_opens_all_urls_in_one_new_window() {
 
     assert_eq!(used.kind, BrowserKind::Firefox);
     assert_eq!(
-        fx.calls(1),
-        [args(&[
-            "firefox",
-            "--new-window",
-            URLS[0],
-            URLS[1],
-            URLS[2]
-        ])]
+        fx.calls(3),
+        [
+            args(&["firefox", "--new-window", URLS[0]]),
+            args(&["firefox", "--new-tab", URLS[1]]),
+            args(&["firefox", "--new-tab", URLS[2]]),
+        ]
     );
+}
+
+#[test]
+fn pinned_firefox_developer_edition_is_found_by_desktop_file() {
+    let fx = Fixture::new();
+    fx.fake_bin("brave");
+    fx.desktop("brave-browser.desktop", "brave %U");
+    fx.set_default("brave-browser.desktop");
+    let firefox = fx.fake_program(&fx.root().join("usr/lib/firefox-developer-edition/firefox"));
+    fx.desktop(
+        "firefox-developer-edition.desktop",
+        &format!("{} %u", firefox.display()),
+    );
+
+    let used = launch(
+        &fx.env,
+        &set(LaunchTarget {
+            browser: Some(BrowserKind::Firefox),
+            profile: None,
+        }),
+    )
+    .unwrap();
+
+    assert_eq!(used.kind, BrowserKind::Firefox);
+    assert_eq!(
+        used.desktop_id.as_deref(),
+        Some("firefox-developer-edition.desktop")
+    );
+    assert_eq!(fx.calls(3)[0], args(&["firefox", "--new-window", URLS[0]]));
+}
+
+#[test]
+fn pinned_firefox_developer_edition_is_found_on_path() {
+    let fx = Fixture::new();
+    fx.fake_bin("firefox-developer-edition");
+
+    let used = launch(
+        &fx.env,
+        &set(LaunchTarget {
+            browser: Some(BrowserKind::Firefox),
+            profile: None,
+        }),
+    )
+    .unwrap();
+
+    assert_eq!(used.kind, BrowserKind::Firefox);
+    assert_eq!(
+        fx.calls(3)[0],
+        args(&["firefox-developer-edition", "--new-window", URLS[0]])
+    );
+}
+
+/// Freedesktop lookup: `<desktop>-mimeapps.list` beats `mimeapps.list` in
+/// the same directory.
+#[test]
+fn desktop_specific_mimeapps_list_wins_over_the_generic_one() {
+    let mut fx = Fixture::new();
+    fx.fake_bin("brave");
+    fx.fake_bin("zen");
+    fx.desktop("brave-browser.desktop", "brave %U");
+    fx.desktop("zen.desktop", "zen %u");
+    fx.set_default("brave-browser.desktop");
+    fs::write(
+        fx.root().join("config/hyprland-mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/https=zen.desktop\n",
+    )
+    .unwrap();
+    fx.env.desktops = vec!["hyprland".into()];
+
+    let used = launch(&fx.env, &default_target()).unwrap();
+
+    assert_eq!(used.kind, BrowserKind::Zen);
+}
+
+#[test]
+fn hyprland_waits_for_a_new_focused_window_before_adding_tabs() {
+    let mut fx = Fixture::new();
+    fx.fake_bin("zen");
+    fx.desktop("zen.desktop", "zen %u");
+    fx.set_default("zen.desktop");
+    fx.hyprland(
+        Duration::from_secs(3),
+        &[
+            (0, &["0xa", "0xb"], "0xa"),
+            (1, &["0xa", "0xb", "0xc"], "0xc"),
+        ],
+    );
+
+    launch(&fx.env, &default_target()).unwrap();
+
+    assert_eq!(fx.calls(3).len(), 3);
+}
+
+/// An existing window taking focus is not the new window: no tab is sent
+/// to it, and the launch reports what it withheld.
+#[test]
+fn hyprland_focus_on_an_existing_window_withholds_the_rest() {
+    let mut fx = Fixture::new();
+    fx.fake_bin("zen");
+    fx.desktop("zen.desktop", "zen %u");
+    fx.set_default("zen.desktop");
+    fx.hyprland(
+        Duration::from_millis(600),
+        &[(0, &["0xa", "0xb"], "0xa"), (1, &["0xa", "0xb"], "0xb")],
+    );
+
+    let err = launch(&fx.env, &default_target()).unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            Error::IncompleteLaunch {
+                opened: 1,
+                total: 3
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(fx.calls(1), [args(&["zen", "--new-window", URLS[2]])]);
+    fx.assert_call_count(1);
+}
+
+/// A new window that is not focused cannot receive `--new-tab` calls.
+#[test]
+fn hyprland_new_window_without_focus_withholds_the_rest() {
+    let mut fx = Fixture::new();
+    fx.fake_bin("zen");
+    fx.desktop("zen.desktop", "zen %u");
+    fx.set_default("zen.desktop");
+    fx.hyprland(
+        Duration::from_millis(600),
+        &[(0, &["0xa"], "0xa"), (1, &["0xa", "0xc"], "0xa")],
+    );
+
+    let err = launch(&fx.env, &default_target()).unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            Error::IncompleteLaunch {
+                opened: 1,
+                total: 3
+            }
+        ),
+        "{err:?}"
+    );
+    fx.assert_call_count(1);
+}
+
+/// Focus moving away mid-sequence stops the launch before the next tab.
+#[test]
+fn hyprland_focus_lost_mid_sequence_withholds_the_rest() {
+    let mut fx = Fixture::new();
+    fx.fake_bin("firefox");
+    fx.desktop("firefox.desktop", "firefox %u");
+    fx.set_default("firefox.desktop");
+    fx.hyprland(
+        Duration::from_secs(3),
+        &[
+            (0, &["0xa"], "0xa"),
+            (1, &["0xa", "0xc"], "0xc"),
+            (2, &["0xa", "0xc"], "0xa"),
+        ],
+    );
+
+    let err = launch(&fx.env, &default_target()).unwrap_err();
+
+    assert!(
+        matches!(
+            err,
+            Error::IncompleteLaunch {
+                opened: 2,
+                total: 3
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        fx.calls(2),
+        [
+            args(&["firefox", "--new-window", URLS[0]]),
+            args(&["firefox", "--new-tab", URLS[1]]),
+        ]
+    );
+    fx.assert_call_count(2);
 }
 
 #[test]
