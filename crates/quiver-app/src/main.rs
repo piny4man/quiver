@@ -2,6 +2,7 @@ mod app;
 mod backend;
 mod editor;
 mod palette;
+mod theme;
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -13,6 +14,7 @@ use quiver_launch::Environment;
 use crate::app::QuiverApp;
 use crate::backend::StoreBackend;
 
+#[hotpath::main]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Multi-threaded so the backend's `Handle::block_on` calls can make
     // progress from the UI thread.

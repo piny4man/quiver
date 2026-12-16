@@ -7,6 +7,7 @@ use std::pin::Pin;
 use quiver_core::{LaunchTarget, NewTabSet, Store, TabEntry, TabSet};
 use quiver_launch::{Environment, Window};
 use tokio::runtime::Handle;
+use uuid::Uuid;
 
 pub type OpenFuture = Pin<Box<dyn Future<Output = Result<String, String>>>>;
 
@@ -21,6 +22,8 @@ pub trait Backend {
     /// Reads the windows the default browser has open. Never writes to the
     /// browser's files.
     fn capture(&self) -> Result<Vec<Window>, String>;
+    /// Deletes the set. The store keeps a tombstone so sync can see it.
+    fn delete(&self, id: Uuid) -> Result<(), String>;
 }
 
 /// The real backend: SQLite store plus the Linux launcher.
@@ -76,6 +79,12 @@ impl Backend for StoreBackend {
 
     fn capture(&self) -> Result<Vec<Window>, String> {
         quiver_launch::capture(&self.env, &LaunchTarget::default()).map_err(|e| e.to_string())
+    }
+
+    fn delete(&self, id: Uuid) -> Result<(), String> {
+        self.runtime
+            .block_on(self.store.delete(id))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -165,5 +174,31 @@ mod tests {
         let backend = backend(&runtime);
 
         assert!(backend.capture().is_err());
+    }
+
+    #[test]
+    fn delete_removes_the_set_from_the_list() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = backend(&runtime);
+        let gone = backend.create("Old", vec![]).unwrap();
+        let kept = backend.create("Kept", vec![]).unwrap();
+
+        backend.delete(gone.id).unwrap();
+
+        let names: Vec<_> = runtime
+            .block_on(backend.store.list())
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, [kept.name]);
+        assert!(
+            backend.delete(gone.id).is_err(),
+            "a deleted set cannot be deleted again"
+        );
     }
 }

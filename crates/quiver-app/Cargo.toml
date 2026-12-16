@@ -5,11 +5,17 @@ edition.workspace = true
 
 [dependencies]
 freya.workspace = true
+hotpath.workspace = true
 quiver-core.workspace = true
 quiver-launch.workspace = true
 tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
+
+[features]
+# Profile with hotpath: `cargo run --release -p quiver-app --features hotpath`.
+# The report prints when the window closes.
+hotpath = ["hotpath/hotpath", "freya/hotpath"]
 
 [dev-dependencies]
 freya-testing.workspace = true
