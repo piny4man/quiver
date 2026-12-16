@@ -4,20 +4,23 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use quiver_core::{NewTabSet, Store, TabSet};
-use quiver_launch::Environment;
+use quiver_core::{LaunchTarget, NewTabSet, Store, TabEntry, TabSet};
+use quiver_launch::{Environment, Window};
 use tokio::runtime::Handle;
 
 pub type OpenFuture = Pin<Box<dyn Future<Output = Result<String, String>>>>;
 
 pub trait Backend {
-    /// Creates an empty set called `name`.
-    fn create(&self, name: &str) -> Result<TabSet, String>;
+    /// Creates a set called `name` holding `tabs`.
+    fn create(&self, name: &str, tabs: Vec<TabEntry>) -> Result<TabSet, String>;
     /// Persists `set` and returns the stored version.
     fn save(&self, set: &TabSet) -> Result<TabSet, String>;
     /// Opens `set` as given (its target decides the browser). Resolves to a
     /// short description of the browser used.
     fn open(&self, set: TabSet) -> OpenFuture;
+    /// Reads the windows the default browser has open. Never writes to the
+    /// browser's files.
+    fn capture(&self) -> Result<Vec<Window>, String>;
 }
 
 /// The real backend: SQLite store plus the Linux launcher.
@@ -38,9 +41,10 @@ impl StoreBackend {
 }
 
 impl Backend for StoreBackend {
-    fn create(&self, name: &str) -> Result<TabSet, String> {
+    fn create(&self, name: &str, tabs: Vec<TabEntry>) -> Result<TabSet, String> {
         let new = NewTabSet {
             name: name.to_owned(),
+            tabs,
             ..NewTabSet::default()
         };
         self.runtime
@@ -68,6 +72,10 @@ impl Backend for StoreBackend {
                 Err(e) => Err(format!("launcher crashed: {e}")),
             }
         })
+    }
+
+    fn capture(&self) -> Result<Vec<Window>, String> {
+        quiver_launch::capture(&self.env, &LaunchTarget::default()).map_err(|e| e.to_string())
     }
 }
 
@@ -105,7 +113,7 @@ mod tests {
             .unwrap();
         let backend = backend(&runtime);
 
-        let mut set = backend.create("Inbox").unwrap();
+        let mut set = backend.create("Inbox", vec![]).unwrap();
         set.name = "Reading".into();
         let saved = backend.save(&set).unwrap();
 
@@ -122,10 +130,40 @@ mod tests {
             .build()
             .unwrap();
         let backend = backend(&runtime);
-        let set = backend.create("Empty").unwrap();
+        let set = backend.create("Empty", vec![]).unwrap();
 
         let result = runtime.block_on(backend.open(set));
 
         assert_eq!(result.unwrap_err(), "the tab set has no tabs");
+    }
+
+    #[test]
+    fn create_keeps_the_given_tabs_in_order() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = backend(&runtime);
+        let tabs = ["https://a.example/", "https://b.example/"]
+            .map(|u| TabEntry::new(u.parse().unwrap()))
+            .to_vec();
+
+        let set = backend.create("Captured", tabs).unwrap();
+
+        let urls: Vec<_> = set.tabs.iter().map(|t| t.url.as_str()).collect();
+        assert_eq!(urls, ["https://a.example/", "https://b.example/"]);
+    }
+
+    #[test]
+    fn capture_reports_errors_instead_of_panicking() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = backend(&runtime);
+
+        assert!(backend.capture().is_err());
     }
 }
