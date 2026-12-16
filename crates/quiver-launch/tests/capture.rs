@@ -426,13 +426,14 @@ fn capture_files_are_never_modified() {
 }
 
 #[test]
-fn brave_is_not_supported_yet() {
+fn browsers_without_a_session_reader_are_not_supported() {
     let fx = Fixture::new();
+    let other = BrowserKind::Other("epiphany".into());
 
-    let err = capture(&fx.env, &pinned(BrowserKind::Brave, None)).unwrap_err();
+    let err = capture(&fx.env, &pinned(other.clone(), None)).unwrap_err();
 
     assert!(
-        matches!(&err, Error::CaptureUnsupported(BrowserKind::Brave)),
+        matches!(&err, Error::CaptureUnsupported(kind) if kind == &other),
         "{err:?}"
     );
 }

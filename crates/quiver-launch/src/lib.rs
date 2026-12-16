@@ -19,6 +19,7 @@ mod plan;
 mod profile;
 mod resolve;
 mod run;
+mod snss;
 
 pub use capture::{Window, capture};
 pub use env::{Environment, WindowWait};

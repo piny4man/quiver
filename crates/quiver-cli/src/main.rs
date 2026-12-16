@@ -41,7 +41,7 @@ enum Commands {
         urls: Vec<String>,
     },
     /// Save the tabs of an open browser window as a new set. Reads the
-    /// browser's session file; Firefox and Zen are supported.
+    /// browser's session file; Firefox, Zen and Brave are supported.
     Capture {
         /// Name for the new set.
         name: String,
@@ -154,9 +154,9 @@ async fn open(store: &Store, name: &str, browser: Option<Browser>) -> Result<()>
     }
     let used = quiver_launch::launch(&Environment::from_env(), &set).map_err(|e| e.to_string())?;
     println!(
-        "opened {:?} ({} tabs) in {}",
+        "opened {:?} ({}) in {}",
         set.name,
-        set.tabs.len(),
+        tab_count(set.tabs.len()),
         used.kind
     );
     Ok(())
@@ -193,7 +193,7 @@ async fn add(store: &Store, name: &str, args: Vec<String>) -> Result<()> {
         }
     }
     .map_err(|e| e.to_string())?;
-    println!("{:?} now has {} tabs", saved.name, saved.tabs.len());
+    println!("{:?} now has {}", saved.name, tab_count(saved.tabs.len()));
     Ok(())
 }
 
@@ -234,7 +234,7 @@ async fn capture(
         })
         .await
         .map_err(|e| e.to_string())?;
-    println!("{:?} now has {} tabs", saved.name, saved.tabs.len());
+    println!("{:?} now has {}", saved.name, tab_count(saved.tabs.len()));
     Ok(())
 }
 
