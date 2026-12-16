@@ -24,7 +24,7 @@ quiver capture Research --browser zen --window 2
 
 - `quiver add` creates the set, or appends to it if it already exists.
 - With no URLs on the command line, `quiver add` reads them from stdin. URLs can be separated by spaces or newlines, and `#` starts a comment.
-- `quiver capture` reads the browser's own session file and never writes to it. Firefox and Zen are supported; Brave is not yet. When several windows are open it lists them: pick one with `--window <number>`. Only web and file pages are saved.
+- `quiver capture` reads the browser's own session file and never writes to it. Firefox, Zen and Brave are supported. Brave's `--profile` takes the profile's display name or its directory name, such as `Default`. Brave saves page titles late, so some tabs may be saved without a title. When several windows are open it lists them: pick one with `--window <number>`. Only web and file pages are saved.
 - Set names are not case-sensitive.
 - Sets are stored in `$XDG_DATA_HOME/quiver/quiver.db`.
 

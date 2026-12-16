@@ -167,6 +167,55 @@ fn zen_session(home: &Home, windows: &[&[(&str, &str)]]) {
     .unwrap();
 }
 
+/// Writes a Brave `Default` profile whose session (Chromium's SNSS format)
+/// has one window with these tabs.
+fn brave_session(home: &Home, tabs: &[(&str, &str)]) {
+    let root = home.path("config/BraveSoftware/Brave-Browser");
+    fs::create_dir_all(root.join("Default/Sessions")).unwrap();
+    fs::write(
+        root.join("Local State"),
+        r#"{"profile":{"info_cache":{"Default":{"name":"Person 1"}}}}"#,
+    )
+    .unwrap();
+    fn command(out: &mut Vec<u8>, id: u8, ints: &[i32], tail: &[u8]) {
+        let mut contents: Vec<u8> = ints.iter().flat_map(|v| v.to_le_bytes()).collect();
+        contents.extend_from_slice(tail);
+        out.extend_from_slice(&(contents.len() as u16 + 1).to_le_bytes());
+        out.push(id);
+        out.extend(contents);
+    }
+    fn string(out: &mut Vec<u8>, len: usize, data: &[u8]) {
+        out.extend_from_slice(&(len as i32).to_le_bytes());
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+    let mut bytes = b"SNSS\x03\0\0\0".to_vec();
+    command(&mut bytes, 9, &[1, 0], &[]);
+    for (tab, (url, title)) in (10..).zip(tabs) {
+        command(&mut bytes, 0, &[1, tab], &[]);
+        command(&mut bytes, 2, &[tab, tab - 10], &[]);
+        let mut pickle = Vec::new();
+        pickle.extend_from_slice(&tab.to_le_bytes());
+        pickle.extend_from_slice(&0i32.to_le_bytes());
+        string(&mut pickle, url.len(), url.as_bytes());
+        let title: Vec<u16> = title.encode_utf16().collect();
+        let title_bytes: Vec<u8> = title.iter().flat_map(|u| u.to_le_bytes()).collect();
+        string(&mut pickle, title.len(), &title_bytes);
+        string(&mut pickle, 0, &[]);
+        pickle.extend_from_slice(&0i32.to_le_bytes());
+        let mut payload = (pickle.len() as u32).to_le_bytes().to_vec();
+        payload.extend(pickle);
+        command(&mut bytes, 6, &[], &payload);
+    }
+    fs::write(
+        root.join("Default/Sessions/Session_13441636758672565"),
+        bytes,
+    )
+    .unwrap();
+}
+
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -287,6 +336,18 @@ async fn add_creates_a_set_and_defaults_the_scheme_to_https() {
     let sets = home.sets().await;
     let docs = sets.iter().find(|s| s.name == "Docs").unwrap();
     assert_eq!(urls(docs), ["https://a.example/x", "https://b.example/"]);
+}
+
+#[tokio::test]
+async fn a_single_tab_is_counted_in_the_singular() {
+    let home = Home::new().await;
+
+    let added = home.quiver(&["add", "Solo", "a.example"]);
+    zen_session(&home, &[&[("https://b.example/", "B")]]);
+    let captured = home.quiver(&["capture", "One", "--browser", "zen"]);
+
+    assert_eq!(stdout(&added), "\"Solo\" now has 1 tab\n");
+    assert_eq!(stdout(&captured), "\"One\" now has 1 tab\n");
 }
 
 #[tokio::test]
@@ -464,15 +525,18 @@ async fn capture_into_an_existing_set_name_is_refused() {
 }
 
 #[tokio::test]
-async fn capture_from_brave_explains_it_is_not_supported_yet() {
+async fn capture_reads_brave_when_it_is_the_default_browser() {
     let home = Home::new().await;
+    brave_session(
+        &home,
+        &[("https://a.example/", "A"), ("https://b.example/", "B")],
+    );
 
     let out = home.quiver(&["capture", "Research"]);
 
-    assert!(!out.status.success());
-    assert!(
-        stderr(&out).contains("not supported yet"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let sets = home.sets().await;
+    let set = sets.iter().find(|s| s.name == "Research").unwrap();
+    assert_eq!(urls(set), ["https://a.example/", "https://b.example/"]);
+    assert_eq!(set.tabs[1].title.as_deref(), Some("B"));
 }

@@ -20,15 +20,12 @@ pub(crate) fn validate(
 ) -> Result<Option<String>> {
     let (found, available) = match &browser.kind {
         BrowserKind::Brave => {
-            let dir = if is_flatpak(browser, "com.brave.Browser") {
-                env.home.join(".var/app/com.brave.Browser/config")
-            } else {
-                env.config_home.clone()
-            };
-            brave(
-                dir.join("BraveSoftware/Brave-Browser/Local State"),
-                requested,
-            )
+            let profiles = brave_profiles(env, browser);
+            let found = profiles
+                .iter()
+                .find(|p| p.dir == requested || p.name == requested)
+                .map(|p| p.dir.clone());
+            (found, profiles.into_iter().map(|p| p.label()).collect())
         }
         BrowserKind::Zen | BrowserKind::Firefox => {
             let names: Vec<String> = mozilla_profiles(env, browser)
@@ -49,32 +46,53 @@ pub(crate) fn validate(
     }
 }
 
-/// Brave profiles from `Local State` → `profile.info_cache`, as
-/// `(directory, display name)`. Returns the directory for either form.
-fn brave(local_state: PathBuf, requested: &str) -> (Option<String>, Vec<String>) {
-    let profiles: Vec<(String, String)> = std::fs::read_to_string(local_state)
+/// A Brave profile from `Local State`.
+#[derive(Debug, Clone)]
+pub(crate) struct BraveProfile {
+    /// The directory name, which `--profile-directory` takes.
+    pub dir: String,
+    /// The name shown in Brave's profile menu.
+    pub name: String,
+}
+
+impl BraveProfile {
+    /// The display name, unless it is just the directory name again.
+    fn label(self) -> String {
+        if self.dir == self.name {
+            self.dir
+        } else {
+            self.name
+        }
+    }
+}
+
+/// Brave's user data directory, which holds `Local State` and one directory
+/// per profile.
+pub(crate) fn brave_root(env: &Environment, browser: &DetectedBrowser) -> PathBuf {
+    let config = if is_flatpak(browser, "com.brave.Browser") {
+        env.home.join(".var/app/com.brave.Browser/config")
+    } else {
+        env.config_home.clone()
+    };
+    config.join("BraveSoftware/Brave-Browser")
+}
+
+/// Profiles from `Local State` → `profile.info_cache`, sorted by directory.
+pub(crate) fn brave_profiles(env: &Environment, browser: &DetectedBrowser) -> Vec<BraveProfile> {
+    std::fs::read_to_string(brave_root(env, browser).join("Local State"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|json| json["profile"]["info_cache"].as_object().cloned())
         .map(|cache| {
             cache
                 .iter()
-                .map(|(dir, info)| {
-                    let name = info["name"].as_str().unwrap_or(dir).to_owned();
-                    (dir.clone(), name)
+                .map(|(dir, info)| BraveProfile {
+                    dir: dir.clone(),
+                    name: info["name"].as_str().unwrap_or(dir).to_owned(),
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    let found = profiles
-        .iter()
-        .find(|(dir, name)| dir == requested || name == requested)
-        .map(|(dir, _)| dir.clone());
-    let available = profiles
-        .into_iter()
-        .map(|(dir, name)| if dir == name { dir } else { name })
-        .collect();
-    (found, available)
+        .unwrap_or_default()
 }
 
 fn is_flatpak(browser: &DetectedBrowser, app: &str) -> bool {
