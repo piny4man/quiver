@@ -2,6 +2,7 @@ mod app;
 mod backend;
 mod editor;
 mod palette;
+mod sync;
 mod theme;
 
 use std::path::PathBuf;

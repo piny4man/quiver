@@ -8,6 +8,7 @@ freya.workspace = true
 hotpath.workspace = true
 quiver-core.workspace = true
 quiver-launch.workspace = true
+quiver-sync.workspace = true
 tokio.workspace = true
 url.workspace = true
 uuid.workspace = true

@@ -63,3 +63,7 @@ Zen needs two settings to open a set in one clean window:
 Quiver never changes your browser profiles. Without these settings, the tabs still open, but some land in pop-up windows. See [docs/spikes/browser-cli.md](docs/spikes/browser-cli.md) for details.
 
 On Hyprland, Quiver waits until the new Zen window has focus before it adds the other tabs. Elsewhere it waits a fixed 1.5 s.
+
+## Sync
+
+Sync is off by default, and with it off Quiver makes no network connections. To sync between your devices, run your own relay and enter it under **Sync settings**. See [docs/self-host-relay.md](docs/self-host-relay.md).
