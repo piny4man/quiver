@@ -3,11 +3,14 @@
 //!
 //! On the LAN, peers find each other with mDNS. No n0 relay or DNS server is
 //! used: the endpoint starts from `presets::Minimal` with relays disabled.
+//! Off the LAN, pass `--relay <url>` to use our own `iroh-relay`; the ticket
+//! then carries the relay URL.
 //!
 //! ```text
 //! desktop$ iroh-sync-spike --data /tmp/q-a create      # prints a ticket
 //! laptop$  iroh-sync-spike --data /tmp/q-b join <TICKET>
 //! either$  iroh-sync-spike --data <dir> open           # reopen after a restart
+//! hotspot$ iroh-sync-spike --relay https://relay.example.com --data <dir> open
 //! ```
 //!
 //! Once running, type `set <key> <value>`, `get <key>`, `ls`, `peers`, `sync` or `quit`.
@@ -22,7 +25,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use iroh::{Endpoint, PublicKey, RelayMode, SecretKey, endpoint::presets, protocol::Router};
+use iroh::{
+    Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    endpoint::presets, protocol::Router,
+};
 use iroh_blobs::{BlobsProtocol, store::fs::FsStore};
 use iroh_docs::{
     ContentStatus, DocTicket, NamespaceId,
@@ -48,6 +54,18 @@ struct Cli {
     /// Without it, the joining side must find the node over mDNS.
     #[arg(long)]
     addrs: bool,
+    /// Our own iroh-relay, e.g. https://relay.example.com. Without it, relays
+    /// are off and peers are found only over mDNS.
+    #[arg(long)]
+    relay: Option<RelayUrl>,
+    /// Token for a relay that uses `access.shared_token`.
+    #[arg(
+        long,
+        env = "IROH_RELAY_TOKEN",
+        hide_env_values = true,
+        requires = "relay"
+    )]
+    relay_token: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -76,18 +94,26 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&cli.data)?;
 
     let started = Instant::now();
-    let node = Node::start(&cli.data).await?;
+    let node = Node::start(&cli.data, relay_mode(cli.relay.as_ref(), cli.relay_token)).await?;
     println!("node id   {}", node.endpoint.id());
     println!("started   {:?}", started.elapsed());
+    if let Some(relay) = &cli.relay {
+        // The ticket needs the home relay, so wait until it is connected.
+        match tokio::time::timeout(RELAY_WAIT, node.endpoint.online()).await {
+            Ok(()) => println!("relay     {relay} ({:?})", started.elapsed()),
+            Err(_) => println!("relay     {relay} not reached after {RELAY_WAIT:?}"),
+        }
+    }
 
     let doc = match cli.cmd {
         Cmd::Create => {
             let doc = node.docs.create().await?;
             save_doc_id(&cli.data, doc.id())?;
-            let addr = if cli.addrs {
-                AddrInfoOptions::Addresses
-            } else {
-                AddrInfoOptions::Id
+            let addr = match (cli.relay.is_some(), cli.addrs) {
+                (true, true) => AddrInfoOptions::RelayAndAddresses,
+                (true, false) => AddrInfoOptions::Relay,
+                (false, true) => AddrInfoOptions::Addresses,
+                (false, false) => AddrInfoOptions::Id,
             };
             let ticket = doc.share(ShareMode::Write, addr).await?;
             println!("doc id    {}", doc.id());
@@ -111,12 +137,13 @@ async fn main() -> Result<()> {
             let known = doc.get_sync_peers().await?.unwrap_or_default().len();
             println!("reopened  {} with {known} known peer(s)", doc.id());
             // Adds the peers stored for this replica and dials them.
-            doc.start_sync(vec![]).await?;
+            doc.start_sync(known_peers(&doc, cli.relay.as_ref()).await)
+                .await?;
             doc
         }
     };
 
-    run(&node, doc, started).await?;
+    run(&node, doc, cli.relay.as_ref(), started).await?;
     node.router.shutdown().await?;
     Ok(())
 }
@@ -129,10 +156,10 @@ struct Node {
 }
 
 impl Node {
-    async fn start(data: &std::path::Path) -> Result<Self> {
+    async fn start(data: &std::path::Path, relay: RelayMode) -> Result<Self> {
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(load_or_create_key(data)?)
-            .relay_mode(RelayMode::Disabled)
+            .relay_mode(relay)
             .address_lookup(MdnsAddressLookup::builder())
             .bind()
             .await?;
@@ -155,7 +182,7 @@ impl Node {
     }
 }
 
-async fn run(node: &Node, doc: Doc, started: Instant) -> Result<()> {
+async fn run(node: &Node, doc: Doc, relay: Option<&RelayUrl>, started: Instant) -> Result<()> {
     let author = node.docs.author_default().await?;
     let mut events = doc.subscribe().await?;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -185,7 +212,7 @@ async fn run(node: &Node, doc: Doc, started: Instant) -> Result<()> {
                 print_event(node, event, started).await;
             }
             _ = retry.tick(), if connected.is_empty() => {
-                resync(&doc, started).await;
+                resync(&doc, relay, started).await;
             }
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
@@ -213,7 +240,7 @@ async fn run(node: &Node, doc: Doc, started: Instant) -> Result<()> {
                         let known = doc.get_sync_peers().await?.unwrap_or_default();
                         println!("{} known peer(s), {} connected", known.len(), connected.len());
                     }
-                    (Some("sync"), None, None) => resync(&doc, started).await,
+                    (Some("sync"), None, None) => resync(&doc, relay, started).await,
                     (Some("quit"), None, None) => break,
                     (Some(""), None, None) => {}
                     _ => println!("?  {HELP}"),
@@ -227,11 +254,48 @@ async fn run(node: &Node, doc: Doc, started: Instant) -> Result<()> {
 
 const HELP: &str = "set <key> <value> | get <key> | ls | peers | sync | quit";
 const RETRY_EVERY: Duration = Duration::from_secs(10);
+const RELAY_WAIT: Duration = Duration::from_secs(10);
+
+/// Relays stay off unless `--relay` names our own server. QUIC address
+/// discovery is off too: the spike's relay serves plain HTTP behind a proxy.
+fn relay_mode(relay: Option<&RelayUrl>, token: Option<String>) -> RelayMode {
+    let Some(url) = relay else {
+        return RelayMode::Disabled;
+    };
+    let config = RelayConfig::new(url.clone(), None);
+    let config = match token {
+        Some(token) => config.with_auth_token(token),
+        None => config,
+    };
+    RelayMode::Custom(RelayMap::from(config))
+}
+
+/// iroh-docs stores peers by id only and dials them through address lookup,
+/// which is mDNS here and fails off the LAN. With a relay, hint it for each.
+fn peer_addrs(ids: Vec<[u8; 32]>, relay: Option<&RelayUrl>) -> Vec<EndpointAddr> {
+    let Some(relay) = relay else {
+        return Vec::new();
+    };
+    ids.iter()
+        .filter_map(|bytes| PublicKey::from_bytes(bytes).ok())
+        .map(|id| EndpointAddr::new(id).with_relay_url(relay.clone()))
+        .collect()
+}
+
+async fn known_peers(doc: &Doc, relay: Option<&RelayUrl>) -> Vec<EndpointAddr> {
+    let ids = doc
+        .get_sync_peers()
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    peer_addrs(ids, relay)
+}
 
 /// Dials the replica's known peers again.
-async fn resync(doc: &Doc, started: Instant) {
+async fn resync(doc: &Doc, relay: Option<&RelayUrl>, started: Instant) {
     let at = format!("[{:>8.2?}]", started.elapsed());
-    match doc.start_sync(vec![]).await {
+    match doc.start_sync(known_peers(doc, relay).await).await {
         Ok(()) => println!("{at} retrying sync with known peers"),
         Err(e) => println!("{at} retry failed: {e}"),
     }
@@ -304,5 +368,43 @@ fn load_doc_id(data: &std::path::Path) -> Result<NamespaceId> {
     match NamespaceId::from_str(text.trim()) {
         Ok(id) => Ok(id),
         Err(e) => bail!("bad doc.id: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relay() -> RelayUrl {
+        "https://relay.example.com".parse().unwrap()
+    }
+
+    #[test]
+    fn no_relay_flag_keeps_relays_disabled() {
+        assert!(matches!(relay_mode(None, None), RelayMode::Disabled));
+    }
+
+    #[test]
+    fn relay_flag_uses_only_that_relay_with_its_token() {
+        let RelayMode::Custom(map) = relay_mode(Some(&relay()), Some("t0k".into())) else {
+            panic!("expected a custom relay map");
+        };
+        assert_eq!(map.urls::<Vec<_>>(), vec![relay()]);
+        let config = map.get(&relay()).unwrap();
+        assert_eq!(config.auth_token.as_deref(), Some("t0k"));
+        assert!(config.quic.is_none(), "QUIC address discovery stays off");
+    }
+
+    #[test]
+    fn known_peers_get_the_relay_as_a_hint() {
+        let id = SecretKey::generate().public();
+        let addrs = peer_addrs(vec![*id.as_bytes()], Some(&relay()));
+        assert_eq!(addrs, vec![EndpointAddr::new(id).with_relay_url(relay())]);
+    }
+
+    #[test]
+    fn without_a_relay_known_peers_are_left_to_iroh_docs() {
+        let id = SecretKey::generate().public();
+        assert!(peer_addrs(vec![*id.as_bytes()], None).is_empty());
     }
 }

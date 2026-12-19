@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 iroh = "1"
 iroh-blobs = "0.103"
 iroh-docs = "0.101"
