@@ -121,9 +121,11 @@ On each device:
 1. Open **Sync settings** in the sidebar.
 2. Turn on **Sync with my other devices**.
 3. Enter the relay URL, for example `relay.example.com`. A bare host means `https://`.
-4. Enter the token. Quiver saves it in the system keyring (Secret Service on Linux), never in its database. If no keyring is available, Quiver refuses to save the token.
+4. Enter the token. Quiver asks for it once and saves it in the system keyring (Secret Service on Linux), never in its database. After that you can **Change token** or **Remove token** at any time.
 5. Press **Test connection**. You should see "Connected to relay.example.com in … ms". If the token is wrong, you see "the relay rejected the token".
 6. Press **Save**.
+
+Sync needs a system keyring, such as GNOME Keyring or KWallet. Without one, there is nowhere safe to keep the token, so Quiver shows a warning and you can't turn sync on.
 
 These settings belong to each device and are never synced.
 

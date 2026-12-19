@@ -1020,7 +1020,8 @@ mod tests {
     }
 
     const RELAY_FIELD: &str = "https://relay.example.com";
-    const TOKEN_FIELD: &str = "Relay token (optional)";
+    const TOKEN_FIELD: &str = "Relay token";
+    const TOKEN_SAVED: &str = "A token is saved in the system keyring.";
 
     #[test]
     fn sync_is_off_until_turned_on() {
@@ -1031,6 +1032,8 @@ mod tests {
             &runner,
             "Sync is off. Quiver makes no network connections."
         ));
+        assert!(!has_text(&runner, RELAY_FIELD), "no relay while off");
+        assert!(!has_text(&runner, "Test connection"));
 
         turn_sync_on(&mut runner);
 
@@ -1039,10 +1042,35 @@ mod tests {
             &runner,
             "Sync is off. Quiver makes no network connections."
         ));
+        assert!(has_text(&runner, RELAY_FIELD));
+        assert!(has_text(&runner, TOKEN_FIELD), "asks for the token");
     }
 
     #[test]
-    fn saves_the_relay_and_puts_the_token_in_the_keyring() {
+    fn without_a_keyring_sync_is_disabled() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Unavailable(
+            "no D-Bus session".into(),
+        )));
+
+        assert!(has_text(&runner, "No system keyring"));
+        assert!(has_text(
+            &runner,
+            "Sync needs the system keyring to keep the relay token safe (no D-Bus session). \
+             Install or unlock a keyring, such as GNOME Keyring or KWallet, then open this screen again."
+        ));
+
+        let (_, at) = sync_switch(&runner);
+        runner.click_cursor(at);
+        runner.poll_n(Duration::from_millis(1), 3);
+
+        assert!(!sync_switch(&runner).0, "the switch does not turn on");
+        assert!(!has_text(&runner, RELAY_FIELD));
+        assert!(!has_text(&runner, "Save"));
+        assert_eq!(backend.sync.borrow().settings, SyncSettings::default());
+    }
+
+    #[test]
+    fn asks_for_the_token_once_and_keeps_it_in_the_keyring() {
         let (mut runner, backend) = launch_sync(FakeBackend::default());
 
         turn_sync_on(&mut runner);
@@ -1062,23 +1090,71 @@ mod tests {
         );
         assert_eq!(*backend.tokens.borrow(), ["s3cret"]);
         assert!(has_text(&runner, "Saved sync settings"));
-        assert!(has_text(&runner, "A token is saved in the system keyring."));
+        assert!(has_text(&runner, TOKEN_SAVED));
+        assert!(!has_text(&runner, TOKEN_FIELD), "not asked again");
+        assert!(has_text(&runner, "Change token"));
+        assert!(has_text(&runner, "Remove token"));
     }
 
     #[test]
-    fn saving_without_a_token_keeps_the_saved_one() {
+    fn a_saved_token_is_not_asked_for_again() {
         let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
 
+        turn_sync_on(&mut runner);
+        assert!(!has_text(&runner, TOKEN_FIELD));
         type_into(&mut runner, RELAY_FIELD, 0, 0, "https://relay.example.com");
         click(&mut runner, "Save");
 
         assert!(backend.tokens.borrow().is_empty());
         assert_eq!(backend.sync.borrow().token, KeyringToken::Saved);
+        assert!(backend.sync.borrow().settings.enabled);
+    }
+
+    #[test]
+    fn a_saved_token_can_be_changed() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
+        turn_sync_on(&mut runner);
+
+        click(&mut runner, "Change token");
+        type_into(&mut runner, TOKEN_FIELD, 0, 0, "n3w");
+        click(&mut runner, "Save");
+
+        assert_eq!(*backend.tokens.borrow(), ["n3w"]);
+        assert!(has_text(&runner, TOKEN_SAVED));
+        assert!(!has_text(&runner, TOKEN_FIELD));
+    }
+
+    #[test]
+    fn changing_the_token_can_be_cancelled() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
+        turn_sync_on(&mut runner);
+
+        click(&mut runner, "Change token");
+        type_into(&mut runner, TOKEN_FIELD, 0, 0, "oops");
+        click(&mut runner, "Keep current token");
+        click(&mut runner, "Save");
+
+        assert!(backend.tokens.borrow().is_empty());
+        assert!(has_text(&runner, TOKEN_SAVED));
+    }
+
+    #[test]
+    fn a_saved_token_can_be_removed() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
+        turn_sync_on(&mut runner);
+
+        click(&mut runner, "Remove token");
+
+        assert_eq!(backend.forgotten.get(), 1);
+        assert!(!has_text(&runner, TOKEN_SAVED));
+        assert!(has_text(&runner, "Removed the token from the keyring"));
+        assert!(has_text(&runner, TOKEN_FIELD), "asks for a new one");
     }
 
     #[test]
     fn a_relay_that_is_not_http_is_not_saved() {
         let (mut runner, backend) = launch_sync(FakeBackend::default());
+        turn_sync_on(&mut runner);
 
         type_into(&mut runner, RELAY_FIELD, 0, 0, "ftp://relay.example.com");
         submit(&mut runner);
@@ -1091,43 +1167,9 @@ mod tests {
     }
 
     #[test]
-    fn without_a_keyring_the_token_is_refused() {
-        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Unavailable(
-            "no D-Bus session".into(),
-        )));
-
-        assert!(has_text(
-            &runner,
-            "No system keyring (no D-Bus session), so a token cannot be saved."
-        ));
-        type_into(&mut runner, TOKEN_FIELD, 0, 0, "s3cret");
-        click(&mut runner, "Save");
-
-        assert!(backend.tokens.borrow().is_empty());
-        assert!(has_text(
-            &runner,
-            "Could not save: no system keyring: no D-Bus session"
-        ));
-        assert_eq!(backend.sync.borrow().settings, SyncSettings::default());
-    }
-
-    #[test]
-    fn a_saved_token_can_be_forgotten() {
-        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
-
-        click(&mut runner, "Forget token");
-
-        assert_eq!(backend.forgotten.get(), 1);
-        assert!(!has_text(
-            &runner,
-            "A token is saved in the system keyring."
-        ));
-        assert!(has_text(&runner, "Removed the token from the keyring"));
-    }
-
-    #[test]
     fn test_connection_shows_how_it_went() {
-        let (mut runner, backend) = launch_sync(FakeBackend::default());
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
+        turn_sync_on(&mut runner);
         type_into(&mut runner, RELAY_FIELD, 0, 0, "relay.example.com");
 
         click(&mut runner, "Test connection");
@@ -1147,6 +1189,7 @@ mod tests {
             relay_result: Err("the relay rejected the token: bad token".into()),
             ..FakeBackend::default()
         });
+        turn_sync_on(&mut runner);
         type_into(&mut runner, RELAY_FIELD, 0, 0, "relay.example.com");
         type_into(&mut runner, TOKEN_FIELD, 0, 0, "typo");
         click(&mut runner, "Test connection");
@@ -1158,6 +1201,7 @@ mod tests {
     #[test]
     fn test_connection_needs_a_relay() {
         let (mut runner, backend) = launch_sync(FakeBackend::default());
+        turn_sync_on(&mut runner);
 
         click(&mut runner, "Test connection");
 

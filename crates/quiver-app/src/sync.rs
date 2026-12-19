@@ -22,6 +22,35 @@ enum Feedback {
     Error(String),
 }
 
+/// Where the relay token stands. Quiver asks for it once, then keeps it in
+/// the keyring until it is changed or removed.
+#[derive(Clone, PartialEq)]
+enum TokenStep {
+    /// No keyring, so there is nowhere safe to keep a token: sync is disabled.
+    NoKeyring(String),
+    /// No token yet: ask for one.
+    Ask,
+    /// A token is in the keyring.
+    Saved,
+    /// Replacing the token in the keyring.
+    Change,
+}
+
+impl TokenStep {
+    fn of(token: &KeyringToken) -> Self {
+        match token {
+            KeyringToken::Unavailable(why) => Self::NoKeyring(why.clone()),
+            KeyringToken::Missing => Self::Ask,
+            KeyringToken::Saved => Self::Saved,
+        }
+    }
+
+    /// Whether the token field is shown.
+    fn asks(&self) -> bool {
+        matches!(self, Self::Ask | Self::Change)
+    }
+}
+
 #[derive(PartialEq)]
 pub struct SyncPanel {
     state: SyncState,
@@ -57,11 +86,14 @@ impl Component for SyncPanel {
                 .unwrap_or_default()
         });
         let mut token = use_state(String::new);
-        let mut saved_token = use_state(|| self.state.token.clone());
+        let mut step = use_state(|| TokenStep::of(&self.state.token));
         let mut feedback = use_state(|| None::<Feedback>);
 
-        // What the user typed, or `None` to keep the saved token.
-        let typed_token = move || Some(token.peek().trim().to_owned()).filter(|t| !t.is_empty());
+        // The token typed in the field, or `None` to keep the saved one.
+        let typed_token = move || {
+            let typed = token.peek().trim().to_owned();
+            (step.peek().asks() && !typed.is_empty()).then_some(typed)
+        };
 
         let mut save = {
             let backend = backend.clone();
@@ -79,7 +111,7 @@ impl Component for SyncPanel {
                     Ok(()) => {
                         if new_token.is_some() {
                             token.set(String::new());
-                            saved_token.set(KeyringToken::Saved);
+                            step.set(TokenStep::Saved);
                         }
                         feedback.set(Some(Feedback::Info("Saved sync settings".into())));
                     }
@@ -92,11 +124,16 @@ impl Component for SyncPanel {
             move |_: Event<PressEventData>| save()
         };
         let on_relay_submit = move |_: String| save();
-        let on_forget = {
+        let on_change_token = move |_: Event<PressEventData>| step.set(TokenStep::Change);
+        let on_keep_token = move |_: Event<PressEventData>| {
+            token.set(String::new());
+            step.set(TokenStep::Saved);
+        };
+        let on_remove_token = {
             let backend = backend.clone();
             move |_: Event<PressEventData>| match backend.forget_token() {
                 Ok(()) => {
-                    saved_token.set(KeyringToken::Missing);
+                    step.set(TokenStep::Ask);
                     feedback.set(Some(Feedback::Info(
                         "Removed the token from the keyring".into(),
                     )));
@@ -129,40 +166,76 @@ impl Component for SyncPanel {
         };
 
         let colors = theme.read().colors.clone();
-        let caption =
-            |text: &str, color: Color| label().caption().color(color).text(text.to_owned());
-        let explainer = if *enabled.read() {
+        let caption = |text: &str| {
+            label()
+                .caption()
+                .color(colors.text_secondary)
+                .text(text.to_owned())
+        };
+        let shown_step = step.read().clone();
+        let no_keyring = match &shown_step {
+            TokenStep::NoKeyring(why) => Some(why.clone()),
+            _ => None,
+        };
+        let keyring_ok = no_keyring.is_none();
+        let on = *enabled.read() && keyring_ok;
+        let changing = shown_step == TokenStep::Change;
+        let explainer = if on {
             "Quiver syncs only through the relay below. Without a relay, devices sync only on the same network."
         } else {
             "Sync is off. Quiver makes no network connections."
         };
-        let token_note = match &*saved_token.read() {
-            KeyringToken::Saved => rect()
+        let token_row = match shown_step {
+            TokenStep::Ask | TokenStep::Change => rect()
+                .spacing(4.)
+                .child(field_row(
+                    "Token",
+                    colors.text_secondary,
+                    Input::new(token)
+                        .mode(InputMode::Hidden('•'))
+                        .placeholder("Relay token")
+                        .width(Size::fill()),
+                ))
+                .child(
+                    rect()
+                        .horizontal()
+                        .cross_align(Alignment::Center)
+                        .spacing(8.)
+                        .child(caption(
+                            "Quiver asks for it once and keeps it in the system keyring.",
+                        ))
+                        .maybe(changing, |el| {
+                            el.child(
+                                Button::new()
+                                    .compact()
+                                    .flat()
+                                    .on_press(on_keep_token)
+                                    .child("Keep current token"),
+                            )
+                        }),
+                )
+                .into_element(),
+            TokenStep::Saved => rect()
                 .horizontal()
                 .cross_align(Alignment::Center)
                 .spacing(8.)
-                .child(caption(
-                    "A token is saved in the system keyring.",
-                    colors.text_secondary,
-                ))
+                .child(caption("A token is saved in the system keyring."))
                 .child(
                     Button::new()
                         .compact()
                         .flat()
-                        .on_press(on_forget)
-                        .child("Forget token"),
+                        .on_press(on_change_token)
+                        .child("Change token"),
+                )
+                .child(
+                    Button::new()
+                        .compact()
+                        .flat()
+                        .on_press(on_remove_token)
+                        .child("Remove token"),
                 )
                 .into_element(),
-            KeyringToken::Missing => caption(
-                "The token goes in the system keyring, never in Quiver's database.",
-                colors.text_secondary,
-            )
-            .into_element(),
-            KeyringToken::Unavailable(why) => caption(
-                &format!("No system keyring ({why}), so a token cannot be saved."),
-                colors.error,
-            )
-            .into_element(),
+            TokenStep::NoKeyring(_) => rect().into_element(),
         };
         let testing = matches!(*feedback.read(), Some(Feedback::Testing));
         let feedback_line = feedback.read().clone().map(|feedback| match feedback {
@@ -178,51 +251,67 @@ impl Component for SyncPanel {
             .padding(16.)
             .spacing(12.)
             .child(label().title().text("Sync"))
+            .map(no_keyring, |el, why| {
+                el.child(keyring_warning(&why, colors.warning, colors.text_secondary))
+            })
             .child(
                 rect()
                     .horizontal()
                     .cross_align(Alignment::Center)
                     .spacing(8.)
-                    .child(Switch::new(enabled))
+                    .child(Switch::new(enabled).enabled(keyring_ok))
                     .child("Sync with my other devices"),
             )
-            .child(caption(explainer, colors.text_secondary))
-            .child(field_row(
-                "Relay",
-                colors.text_secondary,
-                Input::new(relay)
-                    .placeholder("https://relay.example.com")
-                    .width(Size::fill())
-                    .on_submit(on_relay_submit),
-            ))
-            .child(field_row(
-                "Token",
-                colors.text_secondary,
-                Input::new(token)
-                    .mode(InputMode::Hidden('•'))
-                    .placeholder("Relay token (optional)")
-                    .width(Size::fill()),
-            ))
-            .child(token_note)
-            .child(
-                rect()
-                    .horizontal()
-                    .spacing(8.)
-                    .child(Button::new().filled().on_press(on_save).child("Save"))
-                    .child(
-                        Button::new()
-                            .outline()
-                            .enabled(!testing)
-                            .on_press(on_test)
-                            .child("Test connection"),
-                    ),
-            )
+            .child(caption(explainer))
+            .maybe(on, |el| {
+                el.child(field_row(
+                    "Relay",
+                    colors.text_secondary,
+                    Input::new(relay)
+                        .placeholder("https://relay.example.com")
+                        .width(Size::fill())
+                        .on_submit(on_relay_submit),
+                ))
+                .child(token_row)
+            })
+            .maybe(keyring_ok, |el| {
+                el.child(
+                    rect()
+                        .horizontal()
+                        .spacing(8.)
+                        .child(Button::new().filled().on_press(on_save).child("Save"))
+                        .maybe(on, |el| {
+                            el.child(
+                                Button::new()
+                                    .outline()
+                                    .enabled(!testing)
+                                    .on_press(on_test)
+                                    .child("Test connection"),
+                            )
+                        }),
+                )
+            })
             .maybe_child(feedback_line)
     }
 
     fn render_key(&self) -> DiffKey {
         self.key.clone().or(self.default_key())
     }
+}
+
+/// Why sync is disabled when there is no system keyring.
+fn keyring_warning(why: &str, accent: Color, text: Color) -> impl IntoElement {
+    rect()
+        .width(Size::fill())
+        .padding(12.)
+        .spacing(4.)
+        .corner_radius(8.)
+        .border(Border::new().fill(accent).width(1.))
+        .child(label().color(accent).text("No system keyring"))
+        .child(label().caption().color(text).text(format!(
+            "Sync needs the system keyring to keep the relay token safe ({why}). \
+             Install or unlock a keyring, such as GNOME Keyring or KWallet, then open this screen again."
+        )))
 }
 
 fn field_row(text: &str, color: Color, field: impl IntoElement) -> impl IntoElement {
