@@ -9,7 +9,7 @@ hotpath.workspace = true
 quiver-core.workspace = true
 quiver-launch.workspace = true
 quiver-sync.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 url.workspace = true
 uuid.workspace = true
 

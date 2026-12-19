@@ -8,7 +8,7 @@ use url::Url;
 use uuid::Uuid;
 
 /// Identifies the machine that last changed a record. Used for last-write-wins sync.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeviceId(pub Uuid);
 
 impl DeviceId {
@@ -105,6 +105,36 @@ pub struct TabSet {
     pub updated_by: DeviceId,
     /// Tombstone for sync. A deleted set keeps its id and stamps but no tabs.
     pub deleted: bool,
+}
+
+impl TabSet {
+    /// What last-write-wins compares.
+    pub fn stamp(&self) -> Stamp {
+        Stamp {
+            updated_at: self.updated_at,
+            updated_by: self.updated_by,
+            id: self.id,
+        }
+    }
+}
+
+/// The version of a set. A higher stamp wins: later `updated_at` first, then the
+/// higher device id, so every device picks the same winner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Stamp {
+    pub updated_at: DateTime<Utc>,
+    pub updated_by: DeviceId,
+    pub id: Uuid,
+}
+
+/// Another device this one syncs with. Filled in by pairing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    /// The peer's iroh endpoint id.
+    pub endpoint_id: String,
+    pub name: Option<String>,
+    /// The relay the peer was last seen on, if it differs from ours.
+    pub relay: Option<Url>,
 }
 
 /// Input for [`crate::Store::create`].
