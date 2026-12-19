@@ -5,10 +5,12 @@
 //! Every set it takes from a peer bumps a change counter, so the app knows to
 //! reload.
 
+use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use iroh::endpoint::{Connection, ConnectionError, VarInt, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
@@ -19,16 +21,19 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::exchange::{ALPN, ExchangeError, Exchanged, exchange};
+use crate::pair::{Invite, PAIR_ALPN, Pairer, join};
 use crate::relay::relay_mode;
+use crate::ticket::PairTicket;
 
-/// The close code for a device that is not in the peers table.
-const REFUSED: u32 = 1;
+/// The close code for a device that is not in the peers table, or a ticket
+/// that does not match an open invite.
+pub(crate) const REFUSED: u32 = 1;
 /// The close code after a finished exchange.
-const DONE: u32 = 0;
+pub(crate) const DONE: u32 = 0;
 /// The most one peer may take, from dialing to the end of the exchange.
-const PEER_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const PEER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the accepting side waits for the dialer to close.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How the service runs.
 pub struct SyncConfig {
@@ -41,6 +46,17 @@ pub struct SyncConfig {
     pub lan: bool,
     /// How often to sync with every peer, nudges aside.
     pub every: Duration,
+    /// The name other devices show for this one, see [`crate::device_name`].
+    pub name: String,
+}
+
+/// How the last sync with one peer went.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerStatus {
+    /// When the last sync with this peer finished.
+    pub last_sync: Option<DateTime<Utc>>,
+    /// Why the last try failed, if it did. Cleared by the next good sync.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -51,14 +67,29 @@ pub enum SyncError {
     BadPeer(String),
     #[error("could not reach the device: {0}")]
     Connect(String),
-    #[error("the device does not know this one")]
+    #[error("the device does not know this one; pair again")]
     Refused,
     #[error("the device did not answer in time")]
     Timeout,
+    #[error("this ticket has expired or was used already; make a new one")]
+    TicketRejected,
+    #[error("this ticket is from this device; paste it on the other one")]
+    OwnTicket,
     #[error(transparent)]
     Exchange(#[from] ExchangeError),
     #[error(transparent)]
     Store(#[from] quiver_core::Error),
+}
+
+impl SyncError {
+    /// A short reason for a device's sync status.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Connect(_) => "offline or out of reach".into(),
+            Self::Timeout => "did not answer in time".into(),
+            other => other.to_string(),
+        }
+    }
 }
 
 /// One peer's result from [`SyncService::sync_now`].
@@ -77,10 +108,15 @@ pub struct SyncService {
 
 /// What both the accepting and the dialing side use.
 #[derive(Debug)]
-struct Shared {
-    store: Store,
-    relay: Option<RelayUrl>,
-    changes: watch::Sender<u64>,
+pub(crate) struct Shared {
+    pub(crate) store: Store,
+    /// The user's relay, as set.
+    pub(crate) home: Option<Url>,
+    pub(crate) relay: Option<RelayUrl>,
+    pub(crate) name: String,
+    pub(crate) changes: watch::Sender<u64>,
+    pub(crate) statuses: watch::Sender<HashMap<String, PeerStatus>>,
+    pub(crate) invites: Mutex<Vec<Invite>>,
 }
 
 impl SyncService {
@@ -99,11 +135,16 @@ impl SyncService {
 
         let shared = Arc::new(Shared {
             store,
-            relay: config.relay.map(RelayUrl::from),
+            relay: config.relay.clone().map(RelayUrl::from),
+            home: config.relay,
+            name: config.name,
             changes: watch::Sender::new(0),
+            statuses: watch::Sender::new(HashMap::new()),
+            invites: Mutex::new(Vec::new()),
         });
         let router = Router::builder(endpoint.clone())
             .accept(ALPN, Acceptor(shared.clone()))
+            .accept(PAIR_ALPN, Pairer(shared.clone()))
             .spawn();
         let nudge = Arc::new(Notify::new());
         let timer = tokio::spawn(run_timer(
@@ -145,6 +186,41 @@ impl SyncService {
         self.shared.changes.subscribe()
     }
 
+    /// Makes a one-time ticket that lets another device pair with this one
+    /// within [`crate::INVITE_TTL`].
+    pub fn invite(&self) -> PairTicket {
+        self.invite_for(crate::INVITE_TTL)
+    }
+
+    /// Makes a one-time ticket that works for `ttl`.
+    pub fn invite_for(&self, ttl: Duration) -> PairTicket {
+        PairTicket {
+            id: self.id(),
+            relay: self.shared.home.clone(),
+            secret: self.shared.open_invite(ttl),
+        }
+    }
+
+    /// Pairs with the device that made `ticket`: both add each other, then sync.
+    pub async fn join(&self, ticket: &PairTicket) -> Result<Peer, SyncError> {
+        if ticket.id == self.id() {
+            return Err(SyncError::OwnTicket);
+        }
+        let peer = tokio::time::timeout(
+            PEER_TIMEOUT,
+            join(self.router.endpoint(), &self.shared, ticket),
+        )
+        .await
+        .unwrap_or(Err(SyncError::Timeout))?;
+        self.nudge();
+        Ok(peer)
+    }
+
+    /// How the last sync with each peer went, by endpoint id.
+    pub fn statuses(&self) -> watch::Receiver<HashMap<String, PeerStatus>> {
+        self.shared.statuses.subscribe()
+    }
+
     /// Stops accepting and dialing and closes the endpoint.
     pub async fn shutdown(self) {
         self.timer.abort();
@@ -179,6 +255,7 @@ async fn sync_all(endpoint: &Endpoint, shared: &Shared) -> Vec<PeerSync> {
         let result = tokio::time::timeout(PEER_TIMEOUT, dial(endpoint, shared, &peer))
             .await
             .unwrap_or(Err(SyncError::Timeout));
+        shared.synced(&peer.endpoint_id, result.as_ref().map(|_| ()));
         report.push(PeerSync {
             endpoint_id: peer.endpoint_id,
             result,
@@ -220,7 +297,7 @@ async fn dial(endpoint: &Endpoint, shared: &Shared, peer: &Peer) -> Result<Excha
 }
 
 /// `Refused` when the peer closed the connection because it does not know us.
-fn refusal(conn: &Connection) -> Option<SyncError> {
+pub(crate) fn refusal(conn: &Connection) -> Option<SyncError> {
     match conn.close_reason()? {
         ConnectionError::ApplicationClosed(close)
             if close.error_code == VarInt::from_u32(REFUSED) =>
@@ -232,6 +309,27 @@ fn refusal(conn: &Connection) -> Option<SyncError> {
 }
 
 impl Shared {
+    /// Notes how a sync with `id` went.
+    pub(crate) fn synced(&self, id: &str, result: Result<(), &SyncError>) {
+        self.statuses.send_modify(|all| {
+            let status = all.entry(id.to_owned()).or_default();
+            match result {
+                Ok(()) => {
+                    status.last_sync = Some(Utc::now());
+                    status.error = None;
+                }
+                Err(e) => status.error = Some(e.summary()),
+            }
+        });
+    }
+
+    /// Lists a new peer that has not synced yet.
+    pub(crate) fn paired(&self, id: &str) {
+        self.statuses.send_modify(|all| {
+            all.entry(id.to_owned()).or_default();
+        });
+    }
+
     fn record(&self, exchanged: Exchanged) {
         if exchanged.applied > 0 {
             self.changes
@@ -264,6 +362,7 @@ impl ProtocolHandler for Acceptor {
             .await
             .map_err(AcceptError::from_err)?;
         shared.record(exchanged);
+        shared.synced(&remote, Ok(()));
         // The dialer closes once it has read our end; dropping first could cut it off.
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, conn.closed()).await;
         Ok(())

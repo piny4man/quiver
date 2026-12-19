@@ -9,7 +9,9 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use quiver_core::{BrowserKind, LaunchTarget, NewTabSet, Peer, Store, TabEntry, TabSet};
 use quiver_launch::Environment;
-use quiver_sync::{EndpointId, EndpointKey, KeyringTokens, SyncConfig, SyncService};
+use quiver_sync::{
+    EndpointId, EndpointKey, INVITE_TTL, KeyringTokens, PairTicket, SyncConfig, SyncService,
+};
 use url::Url;
 
 #[derive(Parser)]
@@ -60,7 +62,14 @@ enum Commands {
         #[arg(long)]
         window: Option<usize>,
     },
-    /// Devices to sync with, until pairing lands in the app.
+    /// Pair this device with another one. Without a ticket, print a ticket
+    /// for the other device and wait for it; with one, join that device.
+    /// Close the app first: both would use the same device id.
+    Pair {
+        /// A ticket from the other device (QUIVER-...).
+        ticket: Option<String>,
+    },
+    /// Devices to sync with, by hand.
     #[command(hide = true, subcommand)]
     Peer(PeerCommands),
 }
@@ -140,6 +149,7 @@ fn run(command: Commands) -> Result<()> {
                 };
                 capture(&store, &name, target, window).await
             }
+            Commands::Pair { ticket } => pair(&store, ticket.as_deref()).await,
             Commands::Peer(command) => peer(&store, command).await,
         }
     })
@@ -192,7 +202,9 @@ async fn peer(store: &Store, command: PeerCommands) -> Result<()> {
     }
 }
 
-async fn sync_once(store: &Store) -> Result<()> {
+/// Starts the sync service with the saved settings and waits until the relay,
+/// if any, can reach it.
+async fn start_sync(store: &Store) -> Result<SyncService> {
     let settings = store.sync_settings().await.map_err(|e| e.to_string())?;
     if !settings.enabled {
         return Err("sync is off; turn it on in the app's settings".into());
@@ -209,6 +221,7 @@ async fn sync_once(store: &Store) -> Result<()> {
         token,
         lan: true,
         every: Duration::from_secs(3600),
+        name: quiver_sync::device_name(),
     };
     let service = SyncService::start(store.clone(), config)
         .await
@@ -217,8 +230,73 @@ async fn sync_once(store: &Store) -> Result<()> {
         // Without the relay the first dial would miss peers off the LAN.
         let _ = tokio::time::timeout(Duration::from_secs(10), service.online()).await;
     }
+    Ok(service)
+}
+
+async fn sync_once(store: &Store) -> Result<()> {
+    let service = start_sync(store).await?;
     let report = service.sync_now().await;
     service.shutdown().await;
+    print_report(report)
+}
+
+async fn pair(store: &Store, ticket: Option<&str>) -> Result<()> {
+    let ticket = ticket
+        .map(PairTicket::from_str)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let service = start_sync(store).await?;
+    let result = match ticket {
+        Some(ticket) => join(&service, &ticket).await,
+        None => invite(store, &service).await,
+    };
+    service.shutdown().await;
+    result
+}
+
+/// Redeems the other device's ticket, then syncs once.
+async fn join(service: &SyncService, ticket: &PairTicket) -> Result<()> {
+    let peer = service.join(ticket).await.map_err(|e| e.to_string())?;
+    println!(
+        "Paired with {}.",
+        peer.name.as_deref().unwrap_or("the device")
+    );
+    print_report(service.sync_now().await)
+}
+
+/// Prints a ticket and waits until a device redeems it and has synced.
+async fn invite(store: &Store, service: &SyncService) -> Result<()> {
+    let mut statuses = service.statuses();
+    let before: Vec<String> = statuses.borrow_and_update().keys().cloned().collect();
+    println!(
+        "On the other device, run:\n\n    quiver pair {}\n",
+        service.invite()
+    );
+    println!("or paste the ticket in Settings > Sync. It works once, for 10 minutes.");
+    let synced = tokio::time::timeout(
+        INVITE_TTL,
+        statuses.wait_for(|all| {
+            all.iter()
+                .any(|(id, status)| !before.contains(id) && status.last_sync.is_some())
+        }),
+    )
+    .await
+    .map_err(|_| "the ticket expired before a device used it".to_string())?
+    .map_err(|e| e.to_string())?
+    .iter()
+    .find(|(id, status)| !before.contains(id) && status.last_sync.is_some())
+    .map(|(id, _)| id.clone());
+    let peers = store.peers().await.map_err(|e| e.to_string())?;
+    let name = peers
+        .iter()
+        .find(|peer| Some(&peer.endpoint_id) == synced.as_ref())
+        .and_then(|peer| peer.name.as_deref())
+        .unwrap_or("the device");
+    println!("Paired and synced with {name}.");
+    Ok(())
+}
+
+fn print_report(report: Vec<quiver_sync::PeerSync>) -> Result<()> {
     let mut failed = false;
     for peer in report {
         match peer.result {

@@ -1,5 +1,6 @@
 mod app;
 mod backend;
+mod devices;
 mod editor;
 mod palette;
 mod sync;

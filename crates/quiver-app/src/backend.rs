@@ -1,13 +1,14 @@
 //! What the GUI needs from the outside world: the store, the launcher and
 //! sync. The window talks to a [`Backend`] so tests can swap in a fake.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
 use quiver_core::{LaunchTarget, NewTabSet, Store, SyncSettings, TabEntry, TabSet};
 use quiver_launch::{Environment, Window};
-use quiver_sync::{KeyringTokens, SyncHost, TokenError};
+use quiver_sync::{KeyringTokens, PairTicket, PeerStatus, SyncHost, TokenError};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use url::Url;
@@ -16,6 +17,10 @@ use uuid::Uuid;
 pub type OpenFuture = Pin<Box<dyn Future<Output = Result<String, String>>>>;
 /// Resolves to how long the relay took to accept us.
 pub type RelayFuture = Pin<Box<dyn Future<Output = Result<Duration, String>>>>;
+/// Resolves to a pairing ticket, or to the name of the device just paired.
+pub type PairFuture = Pin<Box<dyn Future<Output = Result<String, String>>>>;
+/// The last sync with each paired device, by endpoint id.
+pub type DeviceStatuses = watch::Receiver<HashMap<String, PeerStatus>>;
 
 /// How long "Test connection" waits before calling the relay unreachable.
 const RELAY_TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -27,6 +32,15 @@ pub enum KeyringToken {
     Saved,
     /// There is no keyring to keep a token in; the reason says why.
     Unavailable(String),
+}
+
+/// A paired device, as the Sync screen lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    /// The device's iroh endpoint id.
+    pub id: String,
+    pub name: Option<String>,
+    pub status: PeerStatus,
 }
 
 /// What the Sync screen shows when it opens.
@@ -62,7 +76,24 @@ pub trait Backend {
     fn forget_token(&self) -> Result<(), String>;
     /// Connects to `relay` once, with `token` or, if `None`, the saved one.
     fn test_relay(&self, relay: Url, token: Option<String>) -> RelayFuture;
+    /// The paired devices, with how the last sync with each went.
+    fn devices(&self) -> Result<Vec<Device>, String>;
+    /// Changes whenever a device pairs or a sync with one ends.
+    fn device_statuses(&self) -> DeviceStatuses;
+    /// Makes a one-time ticket for another device to pair with this one.
+    fn invite(&self) -> PairFuture;
+    /// Pairs with the device that made `ticket`. Resolves to its name.
+    fn join(&self, ticket: &str) -> PairFuture;
+    /// Names a paired device; `None` clears the name.
+    fn rename_device(&self, id: &str, name: Option<&str>) -> Result<(), String>;
+    /// Stops syncing with a device. It has to pair again to come back.
+    fn remove_device(&self, id: &str) -> Result<(), String>;
+    /// Puts `text` on the system clipboard.
+    fn copy(&self, text: String) -> Result<(), String>;
 }
+
+/// Why a device the user picked cannot be changed.
+const NOT_PAIRED: &str = "that device is no longer paired";
 
 /// The real backend: SQLite store, the Linux launcher and the sync host.
 pub struct StoreBackend {
@@ -212,9 +243,79 @@ impl Backend for StoreBackend {
                 .unwrap_or_else(|e| Err(format!("relay test crashed: {e}")))
         })
     }
+
+    fn devices(&self) -> Result<Vec<Device>, String> {
+        let peers = self
+            .runtime
+            .block_on(self.store.peers())
+            .map_err(|e| e.to_string())?;
+        let statuses = self.sync.statuses().borrow().clone();
+        Ok(peers
+            .into_iter()
+            .map(|peer| Device {
+                status: statuses.get(&peer.endpoint_id).cloned().unwrap_or_default(),
+                id: peer.endpoint_id,
+                name: peer.name,
+            })
+            .collect())
+    }
+
+    fn device_statuses(&self) -> DeviceStatuses {
+        self.sync.statuses()
+    }
+
+    fn invite(&self) -> PairFuture {
+        let sync = self.sync.clone();
+        self.spawn(async move { sync.invite().await.map(|ticket| ticket.to_string()) })
+    }
+
+    fn join(&self, ticket: &str) -> PairFuture {
+        let ticket = match ticket.trim().parse::<PairTicket>() {
+            Ok(ticket) => ticket,
+            Err(e) => return Box::pin(std::future::ready(Err(e.to_string()))),
+        };
+        let sync = self.sync.clone();
+        self.spawn(async move {
+            let peer = sync.join(&ticket).await?;
+            Ok(peer.name.unwrap_or_else(|| "the device".into()))
+        })
+    }
+
+    fn rename_device(&self, id: &str, name: Option<&str>) -> Result<(), String> {
+        let renamed = self
+            .runtime
+            .block_on(self.store.rename_peer(id, name))
+            .map_err(|e| e.to_string())?;
+        renamed.then_some(()).ok_or_else(|| NOT_PAIRED.into())
+    }
+
+    fn remove_device(&self, id: &str) -> Result<(), String> {
+        let removed = self
+            .runtime
+            .block_on(self.store.remove_peer(id))
+            .map_err(|e| e.to_string())?;
+        removed.then_some(()).ok_or_else(|| NOT_PAIRED.into())
+    }
+
+    fn copy(&self, text: String) -> Result<(), String> {
+        freya::prelude::Clipboard::set(text)
+            .map_err(|_| "the clipboard is not available".to_owned())
+    }
 }
 
 impl StoreBackend {
+    /// Runs `work` on the runtime, so it keeps going while the UI waits.
+    fn spawn(
+        &self,
+        work: impl Future<Output = Result<String, String>> + Send + 'static,
+    ) -> PairFuture {
+        let task = self.runtime.spawn(work);
+        Box::pin(async move {
+            task.await
+                .unwrap_or_else(|e| Err(format!("pairing crashed: {e}")))
+        })
+    }
+
     /// Runs `call` on the system keyring. Keyring calls block on D-Bus, so they
     /// run on a blocking thread.
     fn keyring<T: Send + 'static>(

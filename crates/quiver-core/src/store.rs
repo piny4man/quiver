@@ -6,10 +6,11 @@
 
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use sqlx::{ConnectOptions, Row, SqliteConnection, SqlitePool};
 use url::Url;
 use uuid::Uuid;
 
@@ -46,6 +47,19 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Store {
     pool: SqlitePool,
     device: DeviceId,
+    /// Keeps an in-memory database alive, see [`Store::open_in_memory`].
+    _memory: Option<Arc<Keeper>>,
+}
+
+/// An idle connection to an in-memory database. SQLite drops such a database
+/// with its last connection, and sqlx closes a pooled connection whose query
+/// was cancelled, as when a sync task stops mid-query.
+struct Keeper(#[allow(dead_code)] Mutex<SqliteConnection>);
+
+impl std::fmt::Debug for Keeper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Keeper")
+    }
 }
 
 impl Store {
@@ -55,24 +69,35 @@ impl Store {
             .filename(path)
             .create_if_missing(true)
             .foreign_keys(true);
-        Self::connect(SqlitePoolOptions::new().connect_with(options).await?).await
+        let pool = SqlitePoolOptions::new().connect_with(options).await?;
+        Self::connect(pool, None).await
     }
 
     /// A private in-memory database, for tests and previews.
     pub async fn open_in_memory() -> Result<Self> {
-        let options = SqliteConnectOptions::from_str("sqlite::memory:")?.foreign_keys(true);
-        // One connection: every in-memory connection is a separate database.
+        // A named, shared-cache database: the pool's connection and the
+        // keeper see the same one, and it lasts as long as the keeper.
+        let name = format!(
+            "sqlite:file:quiver-{}?mode=memory&cache=shared",
+            Uuid::now_v7()
+        );
+        let options = SqliteConnectOptions::from_str(&name)?.foreign_keys(true);
+        let keeper = options.connect().await?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
             .await?;
-        Self::connect(pool).await
+        Self::connect(pool, Some(Arc::new(Keeper(Mutex::new(keeper))))).await
     }
 
-    async fn connect(pool: SqlitePool) -> Result<Self> {
+    async fn connect(pool: SqlitePool, memory: Option<Arc<Keeper>>) -> Result<Self> {
         MIGRATOR.run(&pool).await?;
         let device = load_or_create_device_id(&pool).await?;
-        Ok(Self { pool, device })
+        Ok(Self {
+            pool,
+            device,
+            _memory: memory,
+        })
     }
 
     pub fn device_id(&self) -> DeviceId {
@@ -276,6 +301,17 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Sets the name this device shows for a peer. Returns whether the peer
+    /// was known.
+    pub async fn rename_peer(&self, endpoint_id: &str, name: Option<&str>) -> Result<bool> {
+        let done = sqlx::query("UPDATE peers SET name = ? WHERE endpoint_id = ?")
+            .bind(name)
+            .bind(endpoint_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// Returns whether the peer was known.

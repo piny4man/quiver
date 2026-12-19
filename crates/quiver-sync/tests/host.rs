@@ -177,3 +177,39 @@ async fn missing_credentials_are_reported() {
 
     assert_eq!(host.apply().await, Err("no keyring".into()));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_needs_sync_on() {
+    let device = device().await;
+    device.host.apply().await.unwrap();
+
+    assert_eq!(device.host.invite().await, Err("sync is off".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_pair_and_keep_statuses_across_a_restart() {
+    let (_relay, url) = relay_server().await;
+    let a = device().await;
+    let b = device().await;
+    turn_on(&a, &url).await;
+    turn_on(&b, &url).await;
+    a.host.apply().await.unwrap();
+    b.host.apply().await.unwrap();
+    let mut b_statuses = b.host.statuses();
+    let a_id = a.id.to_string();
+
+    let ticket = a.host.invite().await.unwrap();
+    let peer = timeout(WAIT, b.host.join(&ticket)).await.unwrap().unwrap();
+    assert_eq!(peer.endpoint_id, a_id);
+    timeout(
+        WAIT,
+        b_statuses.wait_for(|all| all.get(&a_id).is_some_and(|s| s.last_sync.is_some())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // Settings saved again: the service restarts and the status stays.
+    b.host.apply().await.unwrap();
+
+    assert!(b.host.statuses().borrow()[&a_id].last_sync.is_some());
+}

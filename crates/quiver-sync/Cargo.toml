@@ -5,6 +5,9 @@ edition.workspace = true
 
 [dependencies]
 chrono.workspace = true
+data-encoding.workspace = true
+gethostname.workspace = true
+getrandom.workspace = true
 iroh.workspace = true
 iroh-mdns-address-lookup.workspace = true
 keyring-core.workspace = true
@@ -21,5 +24,6 @@ uuid = { workspace = true, features = ["serde"] }
 zbus-secret-service-keyring-store.workspace = true
 
 [dev-dependencies]
+data-encoding.workspace = true
 iroh-relay = { workspace = true, features = ["server"] }
 tokio.workspace = true

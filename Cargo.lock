@@ -5193,6 +5193,7 @@ dependencies = [
 name = "quiver-app"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "freya",
  "freya-testing",
  "hotpath",
@@ -5252,6 +5253,9 @@ name = "quiver-sync"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "data-encoding",
+ "gethostname",
+ "getrandom 0.3.4",
  "iroh",
  "iroh-mdns-address-lookup",
  "iroh-relay",
