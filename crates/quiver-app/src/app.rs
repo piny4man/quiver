@@ -435,6 +435,32 @@ mod tests {
         /// The device a redeemed ticket pairs with, or why it fails.
         join_result: Result<Device, String>,
         copied: RefCell<Vec<String>>,
+        /// When set, tickets and pairings wait until the test calls `release`,
+        /// like the real ones that wait on the network.
+        hold: Cell<bool>,
+        held: RefCell<Vec<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl FakeBackend {
+        /// Lets every held ticket and pairing finish.
+        fn release(&self) {
+            for gate in self.held.borrow_mut().drain(..) {
+                let _ = gate.send(());
+            }
+        }
+
+        /// Resolves to `result`, after `release` when holding.
+        fn later(&self, result: Result<String, String>) -> PairFuture {
+            if !self.hold.get() {
+                return Box::pin(std::future::ready(result));
+            }
+            let (gate, opened) = tokio::sync::oneshot::channel();
+            self.held.borrow_mut().push(gate);
+            Box::pin(async move {
+                let _ = opened.await;
+                result
+            })
+        }
     }
 
     impl Default for FakeBackend {
@@ -464,6 +490,8 @@ mod tests {
                 joined: RefCell::default(),
                 join_result: Ok(device("ffff0000", Some("Laptop"), PeerStatus::default())),
                 copied: RefCell::default(),
+                hold: Cell::new(false),
+                held: RefCell::default(),
             }
         }
     }
@@ -556,7 +584,7 @@ mod tests {
         }
 
         fn invite(&self) -> PairFuture {
-            Box::pin(std::future::ready(self.ticket.clone()))
+            self.later(self.ticket.clone())
         }
 
         fn join(&self, ticket: &str) -> PairFuture {
@@ -566,7 +594,7 @@ mod tests {
                 self.devices.borrow_mut().push(device);
                 name
             });
-            Box::pin(std::future::ready(result))
+            self.later(result)
         }
 
         fn rename_device(&self, id: &str, name: Option<&str>) -> Result<(), String> {
@@ -1434,6 +1462,41 @@ mod tests {
         click(&mut runner, "Copy");
         assert_eq!(*backend.copied.borrow(), [TICKET]);
         assert!(has_text(&runner, "Copied the ticket"));
+    }
+
+    #[test]
+    fn a_ticket_that_takes_a_while_still_shows_up() {
+        let (mut runner, backend) = launch_sync(with_devices(vec![]));
+        backend.hold.set(true);
+
+        click(&mut runner, "Add a device");
+        assert!(
+            has_text(&runner, "Making a ticket…"),
+            "{:?}",
+            texts(&runner)
+        );
+        backend.release();
+        runner.poll_n(Duration::from_millis(1), 3);
+
+        assert!(has_text(&runner, TICKET), "{:?}", texts(&runner));
+    }
+
+    #[test]
+    fn a_pairing_that_takes_a_while_still_finishes() {
+        let (mut runner, backend) = launch_sync(with_devices(vec![]));
+        backend.hold.set(true);
+
+        type_into(&mut runner, PAIR_FIELD, 0, 0, TICKET);
+        click(&mut runner, "Pair");
+        assert!(has_text(&runner, "Pairing…"), "{:?}", texts(&runner));
+        backend.release();
+        runner.poll_n(Duration::from_millis(1), 3);
+
+        assert!(
+            has_text(&runner, "Paired with Laptop"),
+            "{:?}",
+            texts(&runner)
+        );
     }
 
     #[test]

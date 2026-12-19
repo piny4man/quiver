@@ -63,6 +63,8 @@ impl Component for DevicesSection {
         let mut ticket = use_state(String::new);
         let mut pairing = use_state(|| Pairing::Idle);
         let mut notice = use_state(|| None::<Notice>);
+        // Tasks live in this section's scope, so they survive the button that started them.
+        let scope = current_scope_id();
         // Reload when a device pairs or a sync with one ends.
         use_future({
             let backend = backend.clone();
@@ -87,16 +89,20 @@ impl Component for DevicesSection {
             move |_: Event<PressEventData>| {
                 let making = backend.invite();
                 invite.set(Invite::Making);
-                spawn(async move {
-                    match making.await {
-                        Ok(text) => invite.set(Invite::Ready(text)),
-                        Err(e) => {
-                            invite.set(Invite::Hidden);
-                            notice
-                                .set(Some(Notice::Error(format!("Could not make a ticket: {e}"))));
+                spawn_in_scope(
+                    async move {
+                        match making.await {
+                            Ok(text) => invite.set(Invite::Ready(text)),
+                            Err(e) => {
+                                invite.set(Invite::Hidden);
+                                notice.set(Some(Notice::Error(format!(
+                                    "Could not make a ticket: {e}"
+                                ))));
+                            }
                         }
-                    }
-                });
+                    },
+                    scope,
+                );
             }
         };
         let on_copy = {
@@ -126,18 +132,21 @@ impl Component for DevicesSection {
                 pairing.set(Pairing::Busy);
                 notice.set(Some(Notice::Info("Pairing…".into())));
                 let mut reload = reload.clone();
-                spawn(async move {
-                    let result = match joining.await {
-                        Ok(name) => {
-                            ticket.set(String::new());
-                            reload();
-                            Notice::Info(format!("Paired with {name}"))
-                        }
-                        Err(e) => Notice::Error(format!("Could not pair: {e}")),
-                    };
-                    notice.set(Some(result));
-                    pairing.set(Pairing::Idle);
-                });
+                spawn_in_scope(
+                    async move {
+                        let result = match joining.await {
+                            Ok(name) => {
+                                ticket.set(String::new());
+                                reload();
+                                Notice::Info(format!("Paired with {name}"))
+                            }
+                            Err(e) => Notice::Error(format!("Could not pair: {e}")),
+                        };
+                        notice.set(Some(result));
+                        pairing.set(Pairing::Idle);
+                    },
+                    scope,
+                );
             }
         };
         let on_pair = {
