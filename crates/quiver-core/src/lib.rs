@@ -3,5 +3,5 @@
 pub mod model;
 pub mod store;
 
-pub use model::{BrowserKind, DeviceId, LaunchTarget, NewTabSet, TabEntry, TabSet};
+pub use model::{BrowserKind, DeviceId, LaunchTarget, NewTabSet, SyncSettings, TabEntry, TabSet};
 pub use store::{Error, Store};

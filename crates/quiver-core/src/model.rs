@@ -138,3 +138,14 @@ mod tests {
         assert!("other:".parse::<BrowserKind>().is_err());
     }
 }
+
+/// Per-machine sync settings. Never synced: they live in the local `meta` table.
+///
+/// The relay token is not here: it is a secret and lives in the system keyring.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncSettings {
+    /// Off by default: with sync off, Quiver makes no network connections.
+    pub enabled: bool,
+    /// The user's own iroh relay. `None` means devices sync only on the same network.
+    pub relay: Option<Url>,
+}

@@ -1,15 +1,39 @@
-//! What the GUI needs from the outside world: the store and the launcher.
-//! The window talks to a [`Backend`] so tests can swap in a fake.
+//! What the GUI needs from the outside world: the store, the launcher and the
+//! sync settings. The window talks to a [`Backend`] so tests can swap in a fake.
 
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
-use quiver_core::{LaunchTarget, NewTabSet, Store, TabEntry, TabSet};
+use quiver_core::{LaunchTarget, NewTabSet, Store, SyncSettings, TabEntry, TabSet};
 use quiver_launch::{Environment, Window};
+use quiver_sync::{KeyringTokens, TokenError};
 use tokio::runtime::Handle;
+use url::Url;
 use uuid::Uuid;
 
 pub type OpenFuture = Pin<Box<dyn Future<Output = Result<String, String>>>>;
+/// Resolves to how long the relay took to accept us.
+pub type RelayFuture = Pin<Box<dyn Future<Output = Result<Duration, String>>>>;
+
+/// How long "Test connection" waits before calling the relay unreachable.
+const RELAY_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether a relay token is in the system keyring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyringToken {
+    Missing,
+    Saved,
+    /// There is no keyring to keep a token in; the reason says why.
+    Unavailable(String),
+}
+
+/// What the Sync screen shows when it opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncState {
+    pub settings: SyncSettings,
+    pub token: KeyringToken,
+}
 
 pub trait Backend {
     /// Creates a set called `name` holding `tabs`.
@@ -24,6 +48,15 @@ pub trait Backend {
     fn capture(&self) -> Result<Vec<Window>, String>;
     /// Deletes the set. The store keeps a tombstone so sync can see it.
     fn delete(&self, id: Uuid) -> Result<(), String>;
+    /// This machine's sync settings and whether a relay token is saved.
+    fn sync_state(&self) -> Result<SyncState, String>;
+    /// Saves the settings. A `token` goes to the system keyring first; if it
+    /// cannot be stored there, nothing is saved.
+    fn save_sync(&self, settings: &SyncSettings, token: Option<&str>) -> Result<(), String>;
+    /// Removes the relay token from the keyring.
+    fn forget_token(&self) -> Result<(), String>;
+    /// Connects to `relay` once, with `token` or, if `None`, the saved one.
+    fn test_relay(&self, relay: Url, token: Option<String>) -> RelayFuture;
 }
 
 /// The real backend: SQLite store plus the Linux launcher.
@@ -84,6 +117,71 @@ impl Backend for StoreBackend {
     fn delete(&self, id: Uuid) -> Result<(), String> {
         self.runtime
             .block_on(self.store.delete(id))
+            .map_err(|e| e.to_string())
+    }
+
+    fn sync_state(&self) -> Result<SyncState, String> {
+        let settings = self
+            .runtime
+            .block_on(self.store.sync_settings())
+            .map_err(|e| e.to_string())?;
+        let token = match self.keyring(|tokens| tokens.get()) {
+            Ok(Some(_)) => KeyringToken::Saved,
+            Ok(None) => KeyringToken::Missing,
+            Err(e) => KeyringToken::Unavailable(e),
+        };
+        Ok(SyncState { settings, token })
+    }
+
+    fn save_sync(&self, settings: &SyncSettings, token: Option<&str>) -> Result<(), String> {
+        if let Some(token) = token {
+            let token = token.to_owned();
+            self.keyring(move |tokens| tokens.set(&token))?;
+        }
+        self.runtime
+            .block_on(self.store.set_sync_settings(settings))
+            .map_err(|e| e.to_string())
+    }
+
+    fn forget_token(&self) -> Result<(), String> {
+        self.keyring(|tokens| tokens.clear())
+    }
+
+    fn test_relay(&self, relay: Url, token: Option<String>) -> RelayFuture {
+        let task = self.runtime.spawn(async move {
+            let token = match token {
+                Some(token) => Some(token),
+                // No saved token, or no keyring, both mean: try without one.
+                None => tokio::task::spawn_blocking(|| KeyringTokens::open()?.get())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten(),
+            };
+            quiver_sync::test_relay(&relay, token, RELAY_TEST_TIMEOUT)
+                .await
+                .map_err(|e| e.to_string())
+        });
+        Box::pin(async move {
+            task.await
+                .unwrap_or_else(|e| Err(format!("relay test crashed: {e}")))
+        })
+    }
+}
+
+impl StoreBackend {
+    /// Runs `call` on the system keyring. Keyring calls block on D-Bus, so they
+    /// run on a blocking thread.
+    fn keyring<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&KeyringTokens) -> Result<T, TokenError> + Send + 'static,
+    ) -> Result<T, String> {
+        let task = self
+            .runtime
+            .spawn_blocking(move || call(&KeyringTokens::open()?));
+        self.runtime
+            .block_on(task)
+            .map_err(|e| format!("keyring crashed: {e}"))?
             .map_err(|e| e.to_string())
     }
 }
@@ -174,6 +272,44 @@ mod tests {
         let backend = backend(&runtime);
 
         assert!(backend.capture().is_err());
+    }
+
+    #[test]
+    fn sync_settings_are_saved_without_touching_the_keyring() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = backend(&runtime);
+        let settings = SyncSettings {
+            enabled: true,
+            relay: Some("https://relay.example/".parse().unwrap()),
+        };
+
+        backend.save_sync(&settings, None).unwrap();
+
+        assert_eq!(backend.sync_state().unwrap().settings, settings);
+    }
+
+    #[test]
+    fn a_relay_test_reports_an_unreachable_relay() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = backend(&runtime);
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay: Url = format!("http://{}/", free.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        drop(free);
+
+        let result = runtime.block_on(backend.test_relay(relay, Some("token".into())));
+
+        let error = result.unwrap_err();
+        assert!(error.starts_with("could not reach the relay"), "{error}");
     }
 
     #[test]

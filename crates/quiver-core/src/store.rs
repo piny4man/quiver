@@ -13,9 +13,14 @@ use sqlx::{Row, SqliteConnection, SqlitePool};
 use url::Url;
 use uuid::Uuid;
 
-use crate::model::{BrowserKind, DeviceId, LaunchTarget, NewTabSet, TabEntry, TabSet};
+use crate::model::{
+    BrowserKind, DeviceId, LaunchTarget, NewTabSet, SyncSettings, TabEntry, TabSet,
+};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+const SYNC_ENABLED: &str = "sync.enabled";
+const SYNC_RELAY_URL: &str = "sync.relay_url";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -31,6 +36,8 @@ pub enum Error {
     EmptyName,
     #[error("corrupt row: {0}")]
     Corrupt(String),
+    #[error("relay URL must start with http:// or https://")]
+    RelayScheme,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -172,6 +179,62 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         delete_tabs(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// This machine's sync settings. Off when never saved.
+    pub async fn sync_settings(&self) -> Result<SyncSettings> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT key, value FROM meta WHERE key IN (?, ?)")
+                .bind(SYNC_ENABLED)
+                .bind(SYNC_RELAY_URL)
+                .fetch_all(&self.pool)
+                .await?;
+
+        let mut settings = SyncSettings::default();
+        for (key, value) in rows {
+            match key.as_str() {
+                SYNC_ENABLED => settings.enabled = value == "1",
+                _ => {
+                    let url = Url::parse(&value)
+                        .map_err(|e| Error::Corrupt(format!("{SYNC_RELAY_URL}: {e}")))?;
+                    settings.relay = Some(url);
+                }
+            }
+        }
+        Ok(settings)
+    }
+
+    /// Saves this machine's sync settings. The relay must be http or https.
+    pub async fn set_sync_settings(&self, settings: &SyncSettings) -> Result<()> {
+        if let Some(relay) = &settings.relay
+            && !matches!(relay.scheme(), "http" | "https")
+        {
+            return Err(Error::RelayScheme);
+        }
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+            .bind(SYNC_ENABLED)
+            .bind(if settings.enabled { "1" } else { "0" })
+            .execute(&mut *tx)
+            .await?;
+        match &settings.relay {
+            Some(relay) => {
+                sqlx::query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+                    .bind(SYNC_RELAY_URL)
+                    .bind(relay.as_str())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM meta WHERE key = ?")
+                    .bind(SYNC_RELAY_URL)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
         tx.commit().await?;
         Ok(())
     }

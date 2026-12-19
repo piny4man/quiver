@@ -1,0 +1,19 @@
+[package]
+name = "quiver-sync"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iroh.workspace = true
+keyring-core.workspace = true
+n0-future.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
+url.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store.workspace = true
+
+[dev-dependencies]
+iroh-relay = { workspace = true, features = ["server"] }
+tokio.workspace = true

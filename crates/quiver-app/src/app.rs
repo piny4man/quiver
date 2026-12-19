@@ -8,9 +8,10 @@ use quiver_core::TabSet;
 use quiver_launch::Window;
 use uuid::Uuid;
 
-use crate::backend::Backend;
+use crate::backend::{Backend, SyncState};
 use crate::editor::Editor;
 use crate::palette;
+use crate::sync::SyncPanel;
 use crate::theme::quiver_theme;
 
 /// One sidebar row: what the list shows of a set.
@@ -20,6 +21,16 @@ struct SetSummary {
     name: String,
     color: Option<String>,
     tabs: usize,
+}
+
+/// What the right-hand side shows.
+#[derive(Clone)]
+enum Pane {
+    Empty,
+    /// The windows to pick from while capturing.
+    Picking(Vec<Window>),
+    Set(Uuid),
+    Sync(SyncState),
 }
 
 /// Result of the last action, shown under the set list.
@@ -44,10 +55,11 @@ impl App for QuiverApp {
     #[cfg_attr(feature = "hotpath", hotpath::measure(label = "QuiverApp::render"))]
     fn render(&self) -> impl IntoElement {
         let theme = use_init_theme(quiver_theme);
+        // The Sync screen reaches the backend through context.
+        use_provide_context(|| self.backend.clone());
         let mut sets = use_state(|| self.sets.clone());
-        let mut selected = use_state(|| None::<Uuid>);
+        let mut pane = use_state(|| Pane::Empty);
         let mut status = use_state(|| None::<Status>);
-        let mut picking = use_state(|| None::<Vec<Window>>);
 
         // What the sidebar shows, without cloning every set's tabs.
         let summaries = use_memo(move || {
@@ -68,8 +80,7 @@ impl App for QuiverApp {
                 let name = next_new_name(&sets.peek());
                 match backend.create(&name, vec![]) {
                     Ok(set) => {
-                        picking.set(None);
-                        selected.set(Some(set.id));
+                        pane.set(Pane::Set(set.id));
                         sets.write().push(set);
                         status.set(None);
                     }
@@ -84,17 +95,18 @@ impl App for QuiverApp {
             let backend = self.backend.clone();
             Rc::new(move |window: Window| {
                 // Copies of the `State` handles keep this an `Fn`.
-                let (mut picking, mut status, mut selected, mut sets) =
-                    (picking, status, selected, sets);
-                picking.set(None);
+                let (mut pane, mut status, mut sets) = (pane, status, sets);
                 let name = free_name(&sets.peek(), &window.title);
                 match backend.create(&name, window.tabs) {
                     Ok(set) => {
                         status.set(Some(Status::Info(format!("Captured {}", set.name))));
-                        selected.set(Some(set.id));
+                        pane.set(Pane::Set(set.id));
                         sets.write().push(set);
                     }
-                    Err(e) => status.set(Some(Status::Error(format!("Could not save: {e}")))),
+                    Err(e) => {
+                        pane.set(Pane::Empty);
+                        status.set(Some(Status::Error(format!("Could not save: {e}"))));
+                    }
                 }
             })
         };
@@ -103,7 +115,7 @@ impl App for QuiverApp {
             let save_window = save_window.clone();
             move |_: Event<PressEventData>| match backend.capture() {
                 Ok(windows) if windows.is_empty() => {
-                    picking.set(None);
+                    pane.set(Pane::Empty);
                     status.set(Some(Status::Error(
                         "No open window has web pages to capture".into(),
                     )));
@@ -111,12 +123,24 @@ impl App for QuiverApp {
                 Ok(mut windows) if windows.len() == 1 => save_window(windows.remove(0)),
                 Ok(windows) => {
                     status.set(None);
-                    picking.set(Some(windows));
+                    pane.set(Pane::Picking(windows));
                 }
                 Err(e) => status.set(Some(Status::Error(format!("Could not capture: {e}")))),
             }
         };
-        let on_cancel_capture = move |_: Event<PressEventData>| picking.set(None);
+        let on_cancel_capture = move |_: Event<PressEventData>| pane.set(Pane::Empty);
+        let on_sync = {
+            let backend = self.backend.clone();
+            move |_: Event<PressEventData>| match backend.sync_state() {
+                Ok(state) => {
+                    status.set(None);
+                    pane.set(Pane::Sync(state));
+                }
+                Err(e) => status.set(Some(Status::Error(format!(
+                    "Could not read sync settings: {e}"
+                )))),
+            }
+        };
         let on_save = {
             let backend = self.backend.clone();
             EventHandler::new(move |set: TabSet| match backend.save(&set) {
@@ -134,7 +158,9 @@ impl App for QuiverApp {
             EventHandler::new(move |set: TabSet| match backend.delete(set.id) {
                 Ok(()) => {
                     sets.write().retain(|s| s.id != set.id);
-                    selected.set_if_modified(None);
+                    if matches!(*pane.peek(), Pane::Set(id) if id == set.id) {
+                        pane.set(Pane::Empty);
+                    }
                     status.set(Some(Status::Info(format!("Deleted {}", set.name))));
                 }
                 Err(e) => status.set(Some(Status::Error(format!(
@@ -160,8 +186,11 @@ impl App for QuiverApp {
         };
 
         let colors = theme.read().colors.clone();
-        let current = *selected.read();
-        let editing = current.and_then(|id| sets.read().iter().find(|s| s.id == id).cloned());
+        let shown = pane.read().clone();
+        let current = match shown {
+            Pane::Set(id) => Some(id),
+            _ => None,
+        };
 
         let rows = summaries.read().clone().into_iter().map(|set| {
             let id = set.id;
@@ -172,10 +201,7 @@ impl App for QuiverApp {
             } else {
                 colors.text_secondary
             };
-            let on_select = move |_: Event<PressEventData>| {
-                picking.set(None);
-                selected.set(Some(id));
-            };
+            let on_select = move |_: Event<PressEventData>| pane.set(Pane::Set(id));
             let row = Button::new().key(id).expanded().on_press(on_select).child(
                 rect()
                     .horizontal()
@@ -207,9 +233,9 @@ impl App for QuiverApp {
             Status::Info(text) => label().color(colors.text_secondary).text(text),
             Status::Error(text) => label().color(colors.error).text(text),
         });
-        let windows = picking.read().clone();
-        let main = match (windows, editing) {
-            (Some(windows), _) => {
+        let editing = current.and_then(|id| sets.read().iter().find(|s| s.id == id).cloned());
+        let main = match (shown, editing) {
+            (Pane::Picking(windows), _) => {
                 let rows = windows.into_iter().enumerate().map(|(index, window)| {
                     let on_pick = {
                         let save_window = save_window.clone();
@@ -254,10 +280,11 @@ impl App for QuiverApp {
                     )
                     .into_element()
             }
-            (None, Some(set)) => Editor::new(set.clone(), on_save, on_open, on_delete)
+            (Pane::Sync(state), _) => SyncPanel::new(state).into_element(),
+            (Pane::Set(_), Some(set)) => Editor::new(set.clone(), on_save, on_open, on_delete)
                 .key(set.id)
                 .into_element(),
-            (None, None) => rect()
+            (Pane::Set(_) | Pane::Empty, _) => rect()
                 .expanded()
                 .center()
                 .child(
@@ -302,7 +329,14 @@ impl App for QuiverApp {
                             .spacing(4.)
                             .children(rows),
                     )
-                    .maybe_child(status_line),
+                    .maybe_child(status_line)
+                    .child(
+                        Button::new()
+                            .flat()
+                            .expanded()
+                            .on_press(on_sync)
+                            .child("Sync settings"),
+                    ),
             )
             .child(
                 rect()
@@ -337,16 +371,16 @@ fn tab_count(count: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::time::Duration;
 
     use freya_testing::prelude::*;
-    use quiver_core::{BrowserKind, DeviceId, LaunchTarget, TabEntry};
+    use quiver_core::{BrowserKind, DeviceId, LaunchTarget, SyncSettings, TabEntry};
     use quiver_launch::Window;
     use url::Url;
 
     use super::*;
-    use crate::backend::OpenFuture;
+    use crate::backend::{KeyringToken, OpenFuture, RelayFuture};
 
     struct FakeBackend {
         created: RefCell<Vec<TabSet>>,
@@ -356,6 +390,13 @@ mod tests {
         save_error: Option<String>,
         delete_error: Option<String>,
         windows: Result<Vec<Window>, String>,
+        sync: RefCell<SyncState>,
+        sync_error: Option<String>,
+        /// Tokens written to the keyring, in order.
+        tokens: RefCell<Vec<String>>,
+        forgotten: Cell<usize>,
+        tested: RefCell<Vec<(Url, Option<String>)>>,
+        relay_result: Result<Duration, String>,
     }
 
     impl Default for FakeBackend {
@@ -368,6 +409,15 @@ mod tests {
                 save_error: None,
                 delete_error: None,
                 windows: Ok(vec![]),
+                sync: RefCell::new(SyncState {
+                    settings: SyncSettings::default(),
+                    token: KeyringToken::Missing,
+                }),
+                sync_error: None,
+                tokens: RefCell::default(),
+                forgotten: Cell::new(0),
+                tested: RefCell::default(),
+                relay_result: Ok(Duration::from_millis(120)),
             }
         }
     }
@@ -410,6 +460,37 @@ mod tests {
                 .map_or("brave".to_owned(), ToString::to_string);
             self.opened.borrow_mut().push(set);
             Box::pin(std::future::ready(Ok(browser)))
+        }
+
+        fn sync_state(&self) -> Result<SyncState, String> {
+            match &self.sync_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(self.sync.borrow().clone()),
+            }
+        }
+
+        fn save_sync(&self, settings: &SyncSettings, token: Option<&str>) -> Result<(), String> {
+            let mut sync = self.sync.borrow_mut();
+            if let Some(token) = token {
+                if let KeyringToken::Unavailable(why) = &sync.token {
+                    return Err(format!("no system keyring: {why}"));
+                }
+                self.tokens.borrow_mut().push(token.to_owned());
+                sync.token = KeyringToken::Saved;
+            }
+            sync.settings = settings.clone();
+            Ok(())
+        }
+
+        fn forget_token(&self) -> Result<(), String> {
+            self.forgotten.set(self.forgotten.get() + 1);
+            self.sync.borrow_mut().token = KeyringToken::Missing;
+            Ok(())
+        }
+
+        fn test_relay(&self, relay: Url, token: Option<String>) -> RelayFuture {
+            self.tested.borrow_mut().push((relay, token));
+            Box::pin(std::future::ready(self.relay_result.clone()))
         }
     }
 
@@ -903,6 +984,242 @@ mod tests {
             "Could not delete Work: database is locked"
         ));
         assert!(has_text(&runner, "2 tabs"));
+    }
+
+    fn launch_sync(backend: FakeBackend) -> (TestingRunner, Rc<FakeBackend>) {
+        let (mut runner, backend) = launch_with(backend);
+        click(&mut runner, "Sync settings");
+        (runner, backend)
+    }
+
+    fn with_token(token: KeyringToken) -> FakeBackend {
+        let backend = FakeBackend::default();
+        backend.sync.borrow_mut().token = token;
+        backend
+    }
+
+    /// The sync switch: whether it is on, and where to click it.
+    fn sync_switch(runner: &TestingRunner) -> (bool, (f64, f64)) {
+        let switches = runner.find_many(|node, element| {
+            let a11y = element.accessibility();
+            (a11y.builder.role() == AccessibilityRole::Switch).then(|| {
+                let on = a11y.builder.toggled() == Some(true.into());
+                let center = node.layout().area.center();
+                (on, (center.x as f64, center.y as f64))
+            })
+        });
+        assert_eq!(switches.len(), 1, "one sync switch");
+        switches[0]
+    }
+
+    fn turn_sync_on(runner: &mut TestingRunner) {
+        let (on, at) = sync_switch(runner);
+        assert!(!on);
+        runner.click_cursor(at);
+        runner.poll_n(Duration::from_millis(1), 3);
+    }
+
+    const RELAY_FIELD: &str = "https://relay.example.com";
+    const TOKEN_FIELD: &str = "Relay token";
+    const TOKEN_SAVED: &str = "A token is saved in the system keyring.";
+
+    #[test]
+    fn sync_is_off_until_turned_on() {
+        let (mut runner, _) = launch_sync(FakeBackend::default());
+
+        assert!(!sync_switch(&runner).0);
+        assert!(has_text(
+            &runner,
+            "Sync is off. Quiver makes no network connections."
+        ));
+        assert!(!has_text(&runner, RELAY_FIELD), "no relay while off");
+        assert!(!has_text(&runner, "Test connection"));
+
+        turn_sync_on(&mut runner);
+
+        assert!(sync_switch(&runner).0);
+        assert!(!has_text(
+            &runner,
+            "Sync is off. Quiver makes no network connections."
+        ));
+        assert!(has_text(&runner, RELAY_FIELD));
+        assert!(has_text(&runner, TOKEN_FIELD), "asks for the token");
+    }
+
+    #[test]
+    fn without_a_keyring_sync_is_disabled() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Unavailable(
+            "no D-Bus session".into(),
+        )));
+
+        assert!(has_text(&runner, "No system keyring"));
+        assert!(has_text(
+            &runner,
+            "Sync needs the system keyring to keep the relay token safe (no D-Bus session). \
+             Install or unlock a keyring, such as GNOME Keyring or KWallet, then open this screen again."
+        ));
+
+        let (_, at) = sync_switch(&runner);
+        runner.click_cursor(at);
+        runner.poll_n(Duration::from_millis(1), 3);
+
+        assert!(!sync_switch(&runner).0, "the switch does not turn on");
+        assert!(!has_text(&runner, RELAY_FIELD));
+        assert!(!has_text(&runner, "Save"));
+        assert_eq!(backend.sync.borrow().settings, SyncSettings::default());
+    }
+
+    #[test]
+    fn asks_for_the_token_once_and_keeps_it_in_the_keyring() {
+        let (mut runner, backend) = launch_sync(FakeBackend::default());
+
+        turn_sync_on(&mut runner);
+        type_into(&mut runner, RELAY_FIELD, 0, 0, "relay.example.com");
+        type_into(&mut runner, TOKEN_FIELD, 0, 0, "s3cret");
+        assert!(
+            !texts(&runner).iter().any(|t| t.contains("s3cret")),
+            "the token is hidden"
+        );
+        click(&mut runner, "Save");
+
+        let saved = backend.sync.borrow().settings.clone();
+        assert!(saved.enabled);
+        assert_eq!(
+            saved.relay.map(String::from).as_deref(),
+            Some("https://relay.example.com/")
+        );
+        assert_eq!(*backend.tokens.borrow(), ["s3cret"]);
+        assert!(has_text(&runner, "Saved sync settings"));
+        assert!(has_text(&runner, TOKEN_SAVED));
+        assert!(!has_text(&runner, TOKEN_FIELD), "not asked again");
+        assert!(has_text(&runner, "Change token"));
+        assert!(has_text(&runner, "Remove token"));
+    }
+
+    #[test]
+    fn a_saved_token_is_not_asked_for_again() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
+
+        turn_sync_on(&mut runner);
+        assert!(!has_text(&runner, TOKEN_FIELD));
+        type_into(&mut runner, RELAY_FIELD, 0, 0, "https://relay.example.com");
+        click(&mut runner, "Save");
+
+        assert!(backend.tokens.borrow().is_empty());
+        assert_eq!(backend.sync.borrow().token, KeyringToken::Saved);
+        assert!(backend.sync.borrow().settings.enabled);
+    }
+
+    #[test]
+    fn a_saved_token_can_be_changed() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
+        turn_sync_on(&mut runner);
+
+        click(&mut runner, "Change token");
+        type_into(&mut runner, TOKEN_FIELD, 0, 0, "n3w");
+        click(&mut runner, "Save");
+
+        assert_eq!(*backend.tokens.borrow(), ["n3w"]);
+        assert!(has_text(&runner, TOKEN_SAVED));
+        assert!(!has_text(&runner, TOKEN_FIELD));
+    }
+
+    #[test]
+    fn changing_the_token_can_be_cancelled() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
+        turn_sync_on(&mut runner);
+
+        click(&mut runner, "Change token");
+        type_into(&mut runner, TOKEN_FIELD, 0, 0, "oops");
+        click(&mut runner, "Keep current token");
+        click(&mut runner, "Save");
+
+        assert!(backend.tokens.borrow().is_empty());
+        assert!(has_text(&runner, TOKEN_SAVED));
+    }
+
+    #[test]
+    fn a_saved_token_can_be_removed() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
+        turn_sync_on(&mut runner);
+
+        click(&mut runner, "Remove token");
+
+        assert_eq!(backend.forgotten.get(), 1);
+        assert!(!has_text(&runner, TOKEN_SAVED));
+        assert!(has_text(&runner, "Removed the token from the keyring"));
+        assert!(has_text(&runner, TOKEN_FIELD), "asks for a new one");
+    }
+
+    #[test]
+    fn a_relay_that_is_not_http_is_not_saved() {
+        let (mut runner, backend) = launch_sync(FakeBackend::default());
+        turn_sync_on(&mut runner);
+
+        type_into(&mut runner, RELAY_FIELD, 0, 0, "ftp://relay.example.com");
+        submit(&mut runner);
+
+        assert!(has_text(
+            &runner,
+            "relay URL must start with http:// or https://"
+        ));
+        assert_eq!(backend.sync.borrow().settings, SyncSettings::default());
+    }
+
+    #[test]
+    fn test_connection_shows_how_it_went() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
+        turn_sync_on(&mut runner);
+        type_into(&mut runner, RELAY_FIELD, 0, 0, "relay.example.com");
+
+        click(&mut runner, "Test connection");
+
+        assert_eq!(
+            *backend.tested.borrow(),
+            [("https://relay.example.com/".parse().unwrap(), None)],
+            "no typed token: the saved one is used"
+        );
+        assert!(
+            has_text(&runner, "Connected to relay.example.com in 120 ms"),
+            "{:?}",
+            texts(&runner)
+        );
+
+        let (mut runner, backend) = launch_sync(FakeBackend {
+            relay_result: Err("the relay rejected the token: bad token".into()),
+            ..FakeBackend::default()
+        });
+        turn_sync_on(&mut runner);
+        type_into(&mut runner, RELAY_FIELD, 0, 0, "relay.example.com");
+        type_into(&mut runner, TOKEN_FIELD, 0, 0, "typo");
+        click(&mut runner, "Test connection");
+
+        assert_eq!(backend.tested.borrow()[0].1.as_deref(), Some("typo"));
+        assert!(has_text(&runner, "the relay rejected the token: bad token"));
+    }
+
+    #[test]
+    fn test_connection_needs_a_relay() {
+        let (mut runner, backend) = launch_sync(FakeBackend::default());
+        turn_sync_on(&mut runner);
+
+        click(&mut runner, "Test connection");
+
+        assert!(backend.tested.borrow().is_empty());
+        assert!(has_text(&runner, "Enter a relay URL to test"));
+    }
+
+    #[test]
+    fn sync_settings_that_cannot_be_read_are_reported() {
+        let (runner, _) = launch_sync(FakeBackend {
+            sync_error: Some("database is locked".into()),
+            ..FakeBackend::default()
+        });
+
+        assert!(has_text(
+            &runner,
+            "Could not read sync settings: database is locked"
+        ));
     }
 
     /// A set of `count` tabs, each with a page title, like a captured window.

@@ -1,0 +1,385 @@
+//! Settings → Sync: turn sync on, point Quiver at the user's own relay, keep
+//! its token in the system keyring and test the connection.
+//!
+//! Only "Test connection" touches the network, and only when pressed.
+
+use std::rc::Rc;
+
+use freya::prelude::*;
+use quiver_core::SyncSettings;
+use url::Url;
+
+use crate::backend::{Backend, KeyringToken, SyncState};
+
+/// Width of the captions on the left of the field rows.
+const LABEL_WIDTH: f32 = 64.;
+
+/// The last thing the panel did, shown under the buttons.
+#[derive(Clone, PartialEq)]
+enum Feedback {
+    Testing,
+    Info(String),
+    Error(String),
+}
+
+/// Where the relay token stands. Quiver asks for it once, then keeps it in
+/// the keyring until it is changed or removed.
+#[derive(Clone, PartialEq)]
+enum TokenStep {
+    /// No keyring, so there is nowhere safe to keep a token: sync is disabled.
+    NoKeyring(String),
+    /// No token yet: ask for one.
+    Ask,
+    /// A token is in the keyring.
+    Saved,
+    /// Replacing the token in the keyring.
+    Change,
+}
+
+impl TokenStep {
+    fn of(token: &KeyringToken) -> Self {
+        match token {
+            KeyringToken::Unavailable(why) => Self::NoKeyring(why.clone()),
+            KeyringToken::Missing => Self::Ask,
+            KeyringToken::Saved => Self::Saved,
+        }
+    }
+
+    /// Whether the token field is shown.
+    fn asks(&self) -> bool {
+        matches!(self, Self::Ask | Self::Change)
+    }
+}
+
+#[derive(PartialEq)]
+pub struct SyncPanel {
+    state: SyncState,
+    key: DiffKey,
+}
+
+impl SyncPanel {
+    pub fn new(state: SyncState) -> Self {
+        Self {
+            state,
+            key: DiffKey::None,
+        }
+    }
+}
+
+impl KeyExt for SyncPanel {
+    fn key_mut(&mut self) -> &mut DiffKey {
+        &mut self.key
+    }
+}
+
+impl Component for SyncPanel {
+    fn render(&self) -> impl IntoElement {
+        let backend = use_consume::<Rc<dyn Backend>>();
+        let theme = use_theme();
+        let enabled = use_state(|| self.state.settings.enabled);
+        let relay = use_state(|| {
+            self.state
+                .settings
+                .relay
+                .as_ref()
+                .map(Url::to_string)
+                .unwrap_or_default()
+        });
+        let mut token = use_state(String::new);
+        let mut step = use_state(|| TokenStep::of(&self.state.token));
+        let mut feedback = use_state(|| None::<Feedback>);
+
+        // The token typed in the field, or `None` to keep the saved one.
+        let typed_token = move || {
+            let typed = token.peek().trim().to_owned();
+            (step.peek().asks() && !typed.is_empty()).then_some(typed)
+        };
+
+        let mut save = {
+            let backend = backend.clone();
+            move || {
+                let relay = match parse_relay(&relay.peek()) {
+                    Ok(relay) => relay,
+                    Err(e) => return feedback.set(Some(Feedback::Error(e))),
+                };
+                let settings = SyncSettings {
+                    enabled: *enabled.peek(),
+                    relay,
+                };
+                let new_token = typed_token();
+                match backend.save_sync(&settings, new_token.as_deref()) {
+                    Ok(()) => {
+                        if new_token.is_some() {
+                            token.set(String::new());
+                            step.set(TokenStep::Saved);
+                        }
+                        feedback.set(Some(Feedback::Info("Saved sync settings".into())));
+                    }
+                    Err(e) => feedback.set(Some(Feedback::Error(format!("Could not save: {e}")))),
+                }
+            }
+        };
+        let on_save = {
+            let mut save = save.clone();
+            move |_: Event<PressEventData>| save()
+        };
+        let on_relay_submit = move |_: String| save();
+        let on_change_token = move |_: Event<PressEventData>| step.set(TokenStep::Change);
+        let on_keep_token = move |_: Event<PressEventData>| {
+            token.set(String::new());
+            step.set(TokenStep::Saved);
+        };
+        let on_remove_token = {
+            let backend = backend.clone();
+            move |_: Event<PressEventData>| match backend.forget_token() {
+                Ok(()) => {
+                    step.set(TokenStep::Ask);
+                    feedback.set(Some(Feedback::Info(
+                        "Removed the token from the keyring".into(),
+                    )));
+                }
+                Err(e) => feedback.set(Some(Feedback::Error(format!(
+                    "Could not remove the token: {e}"
+                )))),
+            }
+        };
+        let on_test = move |_: Event<PressEventData>| {
+            let url = match parse_relay(&relay.peek()) {
+                Ok(Some(url)) => url,
+                Ok(None) => {
+                    return feedback.set(Some(Feedback::Error("Enter a relay URL to test".into())));
+                }
+                Err(e) => return feedback.set(Some(Feedback::Error(e))),
+            };
+            let host = url.host_str().unwrap_or_default().to_owned();
+            let testing = backend.test_relay(url, typed_token());
+            feedback.set(Some(Feedback::Testing));
+            spawn(async move {
+                let result = match testing.await {
+                    Ok(took) => {
+                        Feedback::Info(format!("Connected to {host} in {} ms", took.as_millis()))
+                    }
+                    Err(e) => Feedback::Error(e),
+                };
+                feedback.set(Some(result));
+            });
+        };
+
+        let colors = theme.read().colors.clone();
+        let caption = |text: &str| {
+            label()
+                .caption()
+                .color(colors.text_secondary)
+                .text(text.to_owned())
+        };
+        let shown_step = step.read().clone();
+        let no_keyring = match &shown_step {
+            TokenStep::NoKeyring(why) => Some(why.clone()),
+            _ => None,
+        };
+        let keyring_ok = no_keyring.is_none();
+        let on = *enabled.read() && keyring_ok;
+        let changing = shown_step == TokenStep::Change;
+        let explainer = if on {
+            "Quiver syncs only through the relay below. Without a relay, devices sync only on the same network."
+        } else {
+            "Sync is off. Quiver makes no network connections."
+        };
+        let token_row = match shown_step {
+            TokenStep::Ask | TokenStep::Change => rect()
+                .spacing(4.)
+                .child(field_row(
+                    "Token",
+                    colors.text_secondary,
+                    Input::new(token)
+                        .mode(InputMode::Hidden('•'))
+                        .placeholder("Relay token")
+                        .width(Size::fill()),
+                ))
+                .child(
+                    rect()
+                        .horizontal()
+                        .cross_align(Alignment::Center)
+                        .spacing(8.)
+                        .child(caption(
+                            "Quiver asks for it once and keeps it in the system keyring.",
+                        ))
+                        .maybe(changing, |el| {
+                            el.child(
+                                Button::new()
+                                    .compact()
+                                    .flat()
+                                    .on_press(on_keep_token)
+                                    .child("Keep current token"),
+                            )
+                        }),
+                )
+                .into_element(),
+            TokenStep::Saved => rect()
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(8.)
+                .child(caption("A token is saved in the system keyring."))
+                .child(
+                    Button::new()
+                        .compact()
+                        .flat()
+                        .on_press(on_change_token)
+                        .child("Change token"),
+                )
+                .child(
+                    Button::new()
+                        .compact()
+                        .flat()
+                        .on_press(on_remove_token)
+                        .child("Remove token"),
+                )
+                .into_element(),
+            TokenStep::NoKeyring(_) => rect().into_element(),
+        };
+        let testing = matches!(*feedback.read(), Some(Feedback::Testing));
+        let feedback_line = feedback.read().clone().map(|feedback| match feedback {
+            Feedback::Testing => label()
+                .color(colors.text_secondary)
+                .text("Connecting to the relay…"),
+            Feedback::Info(text) => label().color(colors.text_secondary).text(text),
+            Feedback::Error(text) => label().color(colors.error).text(text),
+        });
+
+        rect()
+            .expanded()
+            .padding(16.)
+            .spacing(12.)
+            .child(label().title().text("Sync"))
+            .map(no_keyring, |el, why| {
+                el.child(keyring_warning(&why, colors.warning, colors.text_secondary))
+            })
+            .child(
+                rect()
+                    .horizontal()
+                    .cross_align(Alignment::Center)
+                    .spacing(8.)
+                    .child(Switch::new(enabled).enabled(keyring_ok))
+                    .child("Sync with my other devices"),
+            )
+            .child(caption(explainer))
+            .maybe(on, |el| {
+                el.child(field_row(
+                    "Relay",
+                    colors.text_secondary,
+                    Input::new(relay)
+                        .placeholder("https://relay.example.com")
+                        .width(Size::fill())
+                        .on_submit(on_relay_submit),
+                ))
+                .child(token_row)
+            })
+            .maybe(keyring_ok, |el| {
+                el.child(
+                    rect()
+                        .horizontal()
+                        .spacing(8.)
+                        .child(Button::new().filled().on_press(on_save).child("Save"))
+                        .maybe(on, |el| {
+                            el.child(
+                                Button::new()
+                                    .outline()
+                                    .enabled(!testing)
+                                    .on_press(on_test)
+                                    .child("Test connection"),
+                            )
+                        }),
+                )
+            })
+            .maybe_child(feedback_line)
+    }
+
+    fn render_key(&self) -> DiffKey {
+        self.key.clone().or(self.default_key())
+    }
+}
+
+/// Why sync is disabled when there is no system keyring.
+fn keyring_warning(why: &str, accent: Color, text: Color) -> impl IntoElement {
+    rect()
+        .width(Size::fill())
+        .padding(12.)
+        .spacing(4.)
+        .corner_radius(8.)
+        .border(Border::new().fill(accent).width(1.))
+        .child(label().color(accent).text("No system keyring"))
+        .child(label().caption().color(text).text(format!(
+            "Sync needs the system keyring to keep the relay token safe ({why}). \
+             Install or unlock a keyring, such as GNOME Keyring or KWallet, then open this screen again."
+        )))
+}
+
+fn field_row(text: &str, color: Color, field: impl IntoElement) -> impl IntoElement {
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .content(Content::Flex)
+        .cross_align(Alignment::Center)
+        .spacing(8.)
+        .child(
+            label()
+                .width(Size::px(LABEL_WIDTH))
+                .color(color)
+                .caption()
+                .text(text.to_owned()),
+        )
+        .child(rect().width(Size::flex(1.)).child(field))
+}
+
+/// The relay URL as typed: empty means no relay; a bare host means https.
+fn parse_relay(raw: &str) -> Result<Option<Url>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let full = if raw.contains("://") {
+        raw.to_owned()
+    } else {
+        format!("https://{raw}")
+    };
+    let url = Url::parse(&full).map_err(|e| format!("invalid relay URL: {e}"))?;
+    match url.scheme() {
+        "http" | "https" => Ok(Some(url)),
+        _ => Err("relay URL must start with http:// or https://".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_host_means_https() {
+        let url = parse_relay(" relay.example.com ").unwrap().unwrap();
+        assert_eq!(url.as_str(), "https://relay.example.com/");
+    }
+
+    #[test]
+    fn empty_means_no_relay() {
+        assert_eq!(parse_relay("  "), Ok(None));
+    }
+
+    #[test]
+    fn plain_http_is_allowed_for_a_local_relay() {
+        let url = parse_relay("http://192.168.1.5:3340").unwrap().unwrap();
+        assert_eq!(url.as_str(), "http://192.168.1.5:3340/");
+    }
+
+    #[test]
+    fn other_schemes_and_garbage_are_refused() {
+        assert_eq!(
+            parse_relay("ftp://relay.example.com"),
+            Err("relay URL must start with http:// or https://".into())
+        );
+        assert!(
+            parse_relay("https://")
+                .unwrap_err()
+                .starts_with("invalid relay URL")
+        );
+    }
+}
