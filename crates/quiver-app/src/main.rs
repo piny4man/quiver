@@ -11,6 +11,7 @@ use std::rc::Rc;
 use freya::prelude::*;
 use quiver_core::Store;
 use quiver_launch::Environment;
+use quiver_sync::SyncHost;
 
 use crate::app::QuiverApp;
 use crate::backend::StoreBackend;
@@ -31,7 +32,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let store = runtime.block_on(Store::open(&path))?;
     let sets = runtime.block_on(store.list())?;
-    let backend = StoreBackend::new(runtime.handle().clone(), store, env);
+    let sync = SyncHost::system(store.clone());
+    let backend = StoreBackend::new(runtime.handle().clone(), store, env, sync);
+    backend.apply_sync();
 
     launch(
         LaunchConfig::new().with_window(

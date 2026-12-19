@@ -3,10 +3,13 @@
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use quiver_core::{BrowserKind, LaunchTarget, NewTabSet, Store, TabEntry, TabSet};
+use quiver_core::{BrowserKind, LaunchTarget, NewTabSet, Peer, Store, TabEntry, TabSet};
 use quiver_launch::Environment;
+use quiver_sync::{EndpointId, EndpointKey, KeyringTokens, SyncConfig, SyncService};
 use url::Url;
 
 #[derive(Parser)]
@@ -57,6 +60,31 @@ enum Commands {
         #[arg(long)]
         window: Option<usize>,
     },
+    /// Devices to sync with, until pairing lands in the app.
+    #[command(hide = true, subcommand)]
+    Peer(PeerCommands),
+}
+
+#[derive(Subcommand)]
+enum PeerCommands {
+    /// Print this device's id, for `quiver peer add` on the other device.
+    Id,
+    /// List the devices this one syncs with.
+    List,
+    /// Sync with a device. Both devices must add each other.
+    Add {
+        endpoint_id: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// The relay the device uses, when it is not our own.
+        #[arg(long)]
+        relay: Option<String>,
+    },
+    /// Stop syncing with a device.
+    Remove { endpoint_id: String },
+    /// Sync with every device once and report how it went. Close the app
+    /// first: both would use the same device id.
+    Sync,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -112,8 +140,113 @@ fn run(command: Commands) -> Result<()> {
                 };
                 capture(&store, &name, target, window).await
             }
+            Commands::Peer(command) => peer(&store, command).await,
         }
     })
+}
+
+async fn peer(store: &Store, command: PeerCommands) -> Result<()> {
+    match command {
+        PeerCommands::Id => {
+            let key = blocking(|| EndpointKey::open()?.load_or_create()).await?;
+            println!("{}", key.public());
+            Ok(())
+        }
+        PeerCommands::List => {
+            for peer in store.peers().await.map_err(|e| e.to_string())? {
+                let name = peer.name.as_deref().unwrap_or("-");
+                let relay = peer.relay.as_ref().map_or("-", Url::as_str);
+                println!("{}  {name}  {relay}", peer.endpoint_id);
+            }
+            Ok(())
+        }
+        PeerCommands::Add {
+            endpoint_id,
+            name,
+            relay,
+        } => {
+            let id = EndpointId::from_str(&endpoint_id)
+                .map_err(|_| format!("{endpoint_id:?} is not a device id"))?;
+            let relay = relay
+                .map(|r| Url::parse(&r).map_err(|e| format!("invalid relay URL {r:?}: {e}")))
+                .transpose()?;
+            let peer = Peer {
+                endpoint_id: id.to_string(),
+                name,
+                relay,
+            };
+            store.add_peer(&peer).await.map_err(|e| e.to_string())
+        }
+        PeerCommands::Remove { endpoint_id } => {
+            if store
+                .remove_peer(&endpoint_id)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                Ok(())
+            } else {
+                Err(format!("no such peer: {endpoint_id}"))
+            }
+        }
+        PeerCommands::Sync => sync_once(store).await,
+    }
+}
+
+async fn sync_once(store: &Store) -> Result<()> {
+    let settings = store.sync_settings().await.map_err(|e| e.to_string())?;
+    if !settings.enabled {
+        return Err("sync is off; turn it on in the app's settings".into());
+    }
+    let (key, token) = blocking(|| {
+        let key = EndpointKey::open()?.load_or_create()?;
+        let token = KeyringTokens::open()?.get()?;
+        Ok((key, token))
+    })
+    .await?;
+    let config = SyncConfig {
+        key,
+        relay: settings.relay.clone(),
+        token,
+        lan: true,
+        every: Duration::from_secs(3600),
+    };
+    let service = SyncService::start(store.clone(), config)
+        .await
+        .map_err(|e| e.to_string())?;
+    if settings.relay.is_some() {
+        // Without the relay the first dial would miss peers off the LAN.
+        let _ = tokio::time::timeout(Duration::from_secs(10), service.online()).await;
+    }
+    let report = service.sync_now().await;
+    service.shutdown().await;
+    let mut failed = false;
+    for peer in report {
+        match peer.result {
+            Ok(done) => println!(
+                "{}  sent {}, got {}, rejected {}",
+                peer.endpoint_id, done.sent, done.applied, done.rejected
+            ),
+            Err(e) => {
+                failed = true;
+                println!("{}  {e}", peer.endpoint_id);
+            }
+        }
+    }
+    if failed {
+        Err("some devices did not sync".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Runs a keyring call, which blocks on D-Bus, off the async thread.
+async fn blocking<T: Send + 'static>(
+    call: impl FnOnce() -> std::result::Result<T, quiver_sync::TokenError> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(call)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 async fn list(store: &Store, names_only: bool) -> Result<()> {

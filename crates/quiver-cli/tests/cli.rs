@@ -103,6 +103,11 @@ impl Home {
             .env("XDG_DATA_HOME", self.path("data"))
             .env("XDG_DATA_DIRS", self.path("none"))
             .env("PATH", "/usr/bin:/bin")
+            // No session bus, so no test can reach the real keyring.
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}", self.path("none/bus").display()),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -539,4 +544,87 @@ async fn capture_reads_brave_when_it_is_the_default_browser() {
     let set = sets.iter().find(|s| s.name == "Research").unwrap();
     assert_eq!(urls(set), ["https://a.example/", "https://b.example/"]);
     assert_eq!(set.tabs[1].title.as_deref(), Some("B"));
+}
+
+fn endpoint_id() -> String {
+    iroh::SecretKey::generate().public().to_string()
+}
+
+#[tokio::test]
+async fn peers_are_added_listed_and_removed() {
+    let home = Home::new().await;
+    let id = endpoint_id();
+
+    let add = home.quiver(&[
+        "peer",
+        "add",
+        &id,
+        "--name",
+        "Laptop",
+        "--relay",
+        "https://relay.example.com",
+    ]);
+    let list = home.quiver(&["peer", "list"]);
+    let remove = home.quiver(&["peer", "remove", &id]);
+    let after = home.quiver(&["peer", "list"]);
+
+    assert!(add.status.success(), "{}", stderr(&add));
+    let listed = String::from_utf8(list.stdout).unwrap();
+    assert!(listed.contains(&id), "{listed}");
+    assert!(listed.contains("Laptop"), "{listed}");
+    assert!(listed.contains("https://relay.example.com/"), "{listed}");
+    assert!(remove.status.success(), "{}", stderr(&remove));
+    assert!(after.stdout.is_empty());
+    assert!(home.store().await.peers().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_peer_needs_a_real_device_id() {
+    let home = Home::new().await;
+
+    let out = home.quiver(&["peer", "add", "not-an-id"]);
+
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("device id"), "{}", stderr(&out));
+    assert!(home.store().await.peers().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn removing_an_unknown_peer_is_an_error() {
+    let home = Home::new().await;
+
+    let out = home.quiver(&["peer", "remove", &endpoint_id()]);
+
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("no such peer"), "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn peer_commands_stay_out_of_the_help() {
+    let home = Home::new().await;
+
+    let out = home.quiver(&["--help"]);
+
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(!help.contains("peer"), "{help}");
+}
+
+#[tokio::test]
+async fn the_device_id_needs_a_keyring() {
+    let home = Home::new().await;
+
+    let out = home.quiver(&["peer", "id"]);
+
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("keyring"), "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn syncing_needs_sync_turned_on() {
+    let home = Home::new().await;
+
+    let out = home.quiver(&["peer", "sync"]);
+
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("sync is off"), "{}", stderr(&out));
 }

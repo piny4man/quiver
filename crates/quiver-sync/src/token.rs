@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use keyring_core::{CredentialStore, Entry};
 
-const SERVICE: &str = "quiver";
+pub(crate) const SERVICE: &str = "quiver";
 const USER: &str = "relay-token";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -30,10 +30,9 @@ impl KeyringTokens {
     }
 
     fn from_store(store: keyring_core::Result<Arc<CredentialStore>>) -> Result<Self, TokenError> {
-        let store = store.map_err(|e| TokenError::NoKeyring(e.to_string()))?;
-        let entry = Entry::new_in_store(&store, SERVICE, USER)
-            .map_err(|e| TokenError::NoKeyring(e.to_string()))?;
-        Ok(Self { entry })
+        Ok(Self {
+            entry: open_entry(store, USER)?,
+        })
     }
 
     /// The saved token, if any.
@@ -60,14 +59,23 @@ impl KeyringTokens {
     }
 }
 
+/// Our entry named `user` in `store`, or `NoKeyring` when there is no store.
+pub(crate) fn open_entry(
+    store: keyring_core::Result<Arc<CredentialStore>>,
+    user: &str,
+) -> Result<Entry, TokenError> {
+    let store = store.map_err(|e| TokenError::NoKeyring(e.to_string()))?;
+    Entry::new_in_store(&store, SERVICE, user).map_err(|e| TokenError::NoKeyring(e.to_string()))
+}
+
 #[cfg(target_os = "linux")]
-fn system_store() -> keyring_core::Result<Arc<CredentialStore>> {
+pub(crate) fn system_store() -> keyring_core::Result<Arc<CredentialStore>> {
     let store: Arc<CredentialStore> = zbus_secret_service_keyring_store::Store::new()?;
     Ok(store)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn system_store() -> keyring_core::Result<Arc<CredentialStore>> {
+pub(crate) fn system_store() -> keyring_core::Result<Arc<CredentialStore>> {
     Err(keyring_core::Error::NotSupportedByStore(
         "Quiver supports only the Linux Secret Service keyring for now".into(),
     ))

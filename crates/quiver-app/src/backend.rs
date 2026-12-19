@@ -1,5 +1,5 @@
-//! What the GUI needs from the outside world: the store, the launcher and the
-//! sync settings. The window talks to a [`Backend`] so tests can swap in a fake.
+//! What the GUI needs from the outside world: the store, the launcher and
+//! sync. The window talks to a [`Backend`] so tests can swap in a fake.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use quiver_core::{LaunchTarget, NewTabSet, Store, SyncSettings, TabEntry, TabSet};
 use quiver_launch::{Environment, Window};
-use quiver_sync::{KeyringTokens, TokenError};
+use quiver_sync::{KeyringTokens, SyncHost, TokenError};
 use tokio::runtime::Handle;
+use tokio::sync::watch;
 use url::Url;
 use uuid::Uuid;
 
@@ -36,6 +37,10 @@ pub struct SyncState {
 }
 
 pub trait Backend {
+    /// Every set, as stored now.
+    fn list(&self) -> Result<Vec<TabSet>, String>;
+    /// Changes whenever sync brings in sets from another device.
+    fn sync_changes(&self) -> watch::Receiver<u64>;
     /// Creates a set called `name` holding `tabs`.
     fn create(&self, name: &str, tabs: Vec<TabEntry>) -> Result<TabSet, String>;
     /// Persists `set` and returns the stored version.
@@ -59,39 +64,73 @@ pub trait Backend {
     fn test_relay(&self, relay: Url, token: Option<String>) -> RelayFuture;
 }
 
-/// The real backend: SQLite store plus the Linux launcher.
+/// The real backend: SQLite store, the Linux launcher and the sync host.
 pub struct StoreBackend {
     runtime: Handle,
     store: Store,
     env: Environment,
+    sync: SyncHost,
 }
 
 impl StoreBackend {
-    pub fn new(runtime: Handle, store: Store, env: Environment) -> Self {
+    pub fn new(runtime: Handle, store: Store, env: Environment, sync: SyncHost) -> Self {
         Self {
             runtime,
             store,
             env,
+            sync,
         }
+    }
+
+    /// Starts sync if the settings say so, or stops it, in the background.
+    pub fn apply_sync(&self) {
+        let sync = self.sync.clone();
+        self.runtime.spawn(async move {
+            if let Err(e) = sync.apply().await {
+                eprintln!("quiver: sync did not start: {e}");
+            }
+        });
+    }
+
+    /// Passes a local change on to the paired devices soon.
+    fn changed<T>(&self, result: Result<T, String>) -> Result<T, String> {
+        if result.is_ok() {
+            self.sync.nudge();
+        }
+        result
     }
 }
 
 impl Backend for StoreBackend {
+    fn list(&self) -> Result<Vec<TabSet>, String> {
+        self.runtime
+            .block_on(self.store.list())
+            .map_err(|e| e.to_string())
+    }
+
+    fn sync_changes(&self) -> watch::Receiver<u64> {
+        self.sync.changes()
+    }
+
     fn create(&self, name: &str, tabs: Vec<TabEntry>) -> Result<TabSet, String> {
         let new = NewTabSet {
             name: name.to_owned(),
             tabs,
             ..NewTabSet::default()
         };
-        self.runtime
+        let created = self
+            .runtime
             .block_on(self.store.create(new))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        self.changed(created)
     }
 
     fn save(&self, set: &TabSet) -> Result<TabSet, String> {
-        self.runtime
+        let saved = self
+            .runtime
             .block_on(self.store.update(set))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        self.changed(saved)
     }
 
     fn open(&self, set: TabSet) -> OpenFuture {
@@ -115,9 +154,11 @@ impl Backend for StoreBackend {
     }
 
     fn delete(&self, id: Uuid) -> Result<(), String> {
-        self.runtime
+        let deleted = self
+            .runtime
             .block_on(self.store.delete(id))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        self.changed(deleted)
     }
 
     fn sync_state(&self) -> Result<SyncState, String> {
@@ -140,11 +181,15 @@ impl Backend for StoreBackend {
         }
         self.runtime
             .block_on(self.store.set_sync_settings(settings))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        self.apply_sync();
+        Ok(())
     }
 
     fn forget_token(&self) -> Result<(), String> {
-        self.keyring(|tokens| tokens.clear())
+        self.keyring(|tokens| tokens.clear())?;
+        self.apply_sync();
+        Ok(())
     }
 
     fn test_relay(&self, relay: Url, token: Option<String>) -> RelayFuture {
@@ -189,9 +234,11 @@ impl StoreBackend {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use quiver_launch::WindowWait;
+    use quiver_sync::LoadCredentials;
 
     use super::*;
 
@@ -208,7 +255,10 @@ mod tests {
             desktops: vec![],
             window_wait: WindowWait::Fixed(Duration::ZERO),
         };
-        StoreBackend::new(runtime.handle().clone(), store, env)
+        // Tests never reach the system keyring.
+        let credentials: LoadCredentials = Arc::new(|| Err("no keyring in tests".into()));
+        let sync = SyncHost::new(store.clone(), credentials, false, Duration::from_secs(3600));
+        StoreBackend::new(runtime.handle().clone(), store, env, sync)
     }
 
     #[test]

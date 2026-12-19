@@ -129,6 +129,33 @@ Sync needs a system keyring, such as GNOME Keyring or KWallet. Without one, ther
 
 These settings belong to each device and are never synced.
 
+## Pair your devices
+
+Pairing in the app isn't ready yet. Until it is, pair from the command line. The `peer` commands are hidden from `quiver --help`.
+
+1. Turn sync on in each device's **Sync settings**, as above.
+2. On each device, print its id:
+
+   ```sh
+   quiver peer id
+   ```
+
+3. On each device, add the other one's id. Both devices must add each other, because a device only syncs with the devices it has added.
+
+   ```sh
+   quiver peer add <the other device's id> --name laptop
+   ```
+
+   If the other device uses a different relay, add `--relay https://its-relay.example.com/`.
+
+4. Open Quiver on both devices. While the app runs, it syncs every 30 seconds and right after each change you make. Sets from the other device show up in the sidebar.
+
+`quiver peer list` shows the devices you added. `quiver peer remove <id>` stops syncing with one.
+
+To sync once without the app, close the app and run `quiver peer sync`. It prints what it sent to and got from each device. The app and the CLI use the same device id, so don't run both at once.
+
+Each set syncs as a whole. When two devices change the same set, the newer change wins, and the older one is lost. Deleted sets stay deleted on every device.
+
 ## Do I need iroh-dns-server?
 
 Not for now. Quiver pairs devices with a ticket that already holds the relay URL, so devices don't have to look each other up.

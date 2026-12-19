@@ -14,7 +14,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::model::{
-    BrowserKind, DeviceId, LaunchTarget, NewTabSet, SyncSettings, TabEntry, TabSet,
+    BrowserKind, DeviceId, LaunchTarget, NewTabSet, Peer, Stamp, SyncSettings, TabEntry, TabSet,
 };
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -42,6 +42,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Debug, Clone)]
 pub struct Store {
     pool: SqlitePool,
     device: DeviceId,
@@ -181,6 +182,109 @@ impl Store {
         delete_tabs(&mut tx, id).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// The stamp of every set, tombstones included. What a peer compares against.
+    pub async fn stamps(&self) -> Result<Vec<Stamp>> {
+        let rows = sqlx::query("SELECT id, updated_at, updated_by FROM tab_sets")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let id: String = row.try_get("id")?;
+                let updated_by: String = row.try_get("updated_by")?;
+                Ok(Stamp {
+                    updated_at: millis(row.try_get("updated_at")?)?,
+                    updated_by: DeviceId(parse_uuid(&updated_by)?),
+                    id: parse_uuid(&id)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Applies a set from another device if it wins over the local copy.
+    ///
+    /// Returns whether it was applied. The set keeps the other device's stamps,
+    /// and a tombstone keeps no tabs.
+    pub async fn merge(&self, remote: &TabSet) -> Result<bool> {
+        let name = validated_name(&remote.name)?;
+        let mut tx = self.pool.begin().await?;
+        if let Some(local) = fetch(&mut tx, remote.id).await?
+            && local.stamp() >= remote.stamp()
+        {
+            return Ok(false);
+        }
+
+        sqlx::query(
+            "INSERT INTO tab_sets (id, name, color, browser, profile, updated_at, updated_by, deleted)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (id) DO UPDATE SET
+                 name = excluded.name, color = excluded.color, browser = excluded.browser,
+                 profile = excluded.profile, updated_at = excluded.updated_at,
+                 updated_by = excluded.updated_by, deleted = excluded.deleted",
+        )
+        .bind(remote.id.to_string())
+        .bind(name)
+        .bind(&remote.color)
+        .bind(remote.target.browser.as_ref().map(ToString::to_string))
+        .bind(&remote.target.profile)
+        .bind(remote.updated_at.timestamp_millis())
+        .bind(remote.updated_by.to_string())
+        .bind(i64::from(remote.deleted))
+        .execute(&mut *tx)
+        .await?;
+        delete_tabs(&mut tx, remote.id).await?;
+        if !remote.deleted {
+            insert_tabs(&mut tx, remote.id, &numbered(remote.tabs.clone())).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// The devices this one syncs with.
+    pub async fn peers(&self) -> Result<Vec<Peer>> {
+        let rows: Vec<(String, Option<String>, Option<String>)> =
+            sqlx::query_as("SELECT endpoint_id, name, relay_url FROM peers ORDER BY endpoint_id")
+                .fetch_all(&self.pool)
+                .await?;
+        rows.into_iter()
+            .map(|(endpoint_id, name, relay)| {
+                let relay = relay
+                    .map(|url| {
+                        Url::parse(&url).map_err(|e| Error::Corrupt(format!("peer relay: {e}")))
+                    })
+                    .transpose()?;
+                Ok(Peer {
+                    endpoint_id,
+                    name,
+                    relay,
+                })
+            })
+            .collect()
+    }
+
+    /// Adds a peer, or updates its name and relay if it is already known.
+    pub async fn add_peer(&self, peer: &Peer) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO peers (endpoint_id, name, relay_url) VALUES (?, ?, ?)
+             ON CONFLICT (endpoint_id) DO UPDATE SET
+                 name = excluded.name, relay_url = excluded.relay_url",
+        )
+        .bind(&peer.endpoint_id)
+        .bind(&peer.name)
+        .bind(peer.relay.as_ref().map(Url::as_str))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Returns whether the peer was known.
+    pub async fn remove_peer(&self, endpoint_id: &str) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM peers WHERE endpoint_id = ?")
+            .bind(endpoint_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// This machine's sync settings. Off when never saved.
@@ -334,11 +438,15 @@ fn set_from_row(row: &SqliteRow) -> Result<TabSet> {
                 .transpose()?,
             profile: row.try_get("profile")?,
         },
-        updated_at: DateTime::from_timestamp_millis(updated_at)
-            .ok_or_else(|| Error::Corrupt(format!("updated_at {updated_at}")))?,
+        updated_at: millis(updated_at)?,
         updated_by: DeviceId(parse_uuid(&updated_by)?),
         deleted: row.try_get::<i64, _>("deleted")? != 0,
     })
+}
+
+fn millis(value: i64) -> Result<DateTime<Utc>> {
+    DateTime::from_timestamp_millis(value)
+        .ok_or_else(|| Error::Corrupt(format!("updated_at {value}")))
 }
 
 fn parse_uuid(s: &str) -> Result<Uuid> {

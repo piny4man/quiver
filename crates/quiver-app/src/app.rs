@@ -60,6 +60,25 @@ impl App for QuiverApp {
         let mut sets = use_state(|| self.sets.clone());
         let mut pane = use_state(|| Pane::Empty);
         let mut status = use_state(|| None::<Status>);
+        // Reload the list when sync brings in sets from another device. An
+        // open editor keeps its draft: it is keyed by set id.
+        use_future({
+            let backend = self.backend.clone();
+            move || {
+                let backend = backend.clone();
+                let mut changes = backend.sync_changes();
+                async move {
+                    while changes.changed().await.is_ok() {
+                        match backend.list() {
+                            Ok(fresh) => sets.set(fresh),
+                            Err(e) => status.set(Some(Status::Error(format!(
+                                "Could not reload the synced sets: {e}"
+                            )))),
+                        }
+                    }
+                }
+            }
+        });
 
         // What the sidebar shows, without cloning every set's tabs.
         let summaries = use_memo(move || {
@@ -383,6 +402,9 @@ mod tests {
     use crate::backend::{KeyringToken, OpenFuture, RelayFuture};
 
     struct FakeBackend {
+        /// What `list` returns: the store after a sync.
+        stored: RefCell<Vec<TabSet>>,
+        changes: tokio::sync::watch::Sender<u64>,
         created: RefCell<Vec<TabSet>>,
         saved: RefCell<Vec<TabSet>>,
         opened: RefCell<Vec<TabSet>>,
@@ -402,6 +424,8 @@ mod tests {
     impl Default for FakeBackend {
         fn default() -> Self {
             Self {
+                stored: RefCell::default(),
+                changes: tokio::sync::watch::Sender::new(0),
                 created: RefCell::default(),
                 saved: RefCell::default(),
                 opened: RefCell::default(),
@@ -423,6 +447,14 @@ mod tests {
     }
 
     impl Backend for FakeBackend {
+        fn list(&self) -> Result<Vec<TabSet>, String> {
+            Ok(self.stored.borrow().clone())
+        }
+
+        fn sync_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+            self.changes.subscribe()
+        }
+
         fn create(&self, name: &str, tabs: Vec<TabEntry>) -> Result<TabSet, String> {
             let created = TabSet {
                 tabs,
@@ -934,6 +966,48 @@ mod tests {
         let (runner, _) = launch();
 
         assert_eq!(overflow_of(&runner, "Work"), [Some(TextOverflow::Ellipsis)]);
+    }
+
+    /// Sync stores `sets` as if another device sent them, and tells the app.
+    fn sync_brings(runner: &mut TestingRunner, backend: &FakeBackend, sets: Vec<TabSet>) {
+        // Let the app settle first, as it has by the time a peer syncs.
+        runner.poll_n(Duration::from_millis(1), 3);
+        *backend.stored.borrow_mut() = sets;
+        backend.changes.send_modify(|count| *count += 1);
+        runner.poll_n(Duration::from_millis(1), 3);
+    }
+
+    #[test]
+    fn sets_from_another_device_show_up() {
+        let sets = fixtures();
+        let (mut runner, backend) = launch_sets(FakeBackend::default(), sets.clone());
+        let mut sets = sets;
+        sets.push(set(
+            "From laptop",
+            &["https://example.com/"],
+            LaunchTarget::default(),
+        ));
+
+        sync_brings(&mut runner, &backend, sets);
+
+        assert!(has_text(&runner, "From laptop"), "{:?}", texts(&runner));
+        assert!(has_text(&runner, "Work"), "the other sets stay");
+    }
+
+    #[test]
+    fn a_synced_change_leaves_the_open_draft_alone() {
+        let sets = fixtures();
+        let (mut runner, backend) = launch_sets(FakeBackend::default(), sets.clone());
+        click(&mut runner, "Work");
+        type_into(&mut runner, "Work", 1, 4, "Job");
+        let mut sets = sets;
+        sets[1].tabs.clear();
+
+        sync_brings(&mut runner, &backend, sets);
+        click(&mut runner, "Save");
+
+        let saved = last_saved(&backend);
+        assert_eq!(saved.name, "Job", "the typed name is kept");
     }
 
     #[test]

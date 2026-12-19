@@ -4,12 +4,18 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+chrono.workspace = true
 iroh.workspace = true
+iroh-mdns-address-lookup.workspace = true
 keyring-core.workspace = true
 n0-future.workspace = true
+quiver-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["net", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
 url.workspace = true
+uuid = { workspace = true, features = ["serde"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus-secret-service-keyring-store.workspace = true
