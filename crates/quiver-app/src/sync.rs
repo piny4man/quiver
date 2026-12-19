@@ -10,6 +10,7 @@ use quiver_core::SyncSettings;
 use url::Url;
 
 use crate::backend::{Backend, KeyringToken, SyncState};
+use crate::devices::DevicesSection;
 
 /// Width of the captions on the left of the field rows.
 const LABEL_WIDTH: f32 = 64.;
@@ -88,6 +89,8 @@ impl Component for SyncPanel {
         let mut token = use_state(String::new);
         let mut step = use_state(|| TokenStep::of(&self.state.token));
         let mut feedback = use_state(|| None::<Feedback>);
+        // Devices pair through the running sync, so they wait for "on" to be saved.
+        let mut saved_on = use_state(|| self.state.settings.enabled);
 
         // The token typed in the field, or `None` to keep the saved one.
         let typed_token = move || {
@@ -109,6 +112,7 @@ impl Component for SyncPanel {
                 let new_token = typed_token();
                 match backend.save_sync(&settings, new_token.as_deref()) {
                     Ok(()) => {
+                        saved_on.set(settings.enabled);
                         if new_token.is_some() {
                             token.set(String::new());
                             step.set(TokenStep::Saved);
@@ -237,6 +241,7 @@ impl Component for SyncPanel {
                 .into_element(),
             TokenStep::NoKeyring(_) => rect().into_element(),
         };
+        let devices_shown = *saved_on.read() && keyring_ok;
         let testing = matches!(*feedback.read(), Some(Feedback::Testing));
         let feedback_line = feedback.read().clone().map(|feedback| match feedback {
             Feedback::Testing => label()
@@ -246,8 +251,8 @@ impl Component for SyncPanel {
             Feedback::Error(text) => label().color(colors.error).text(text),
         });
 
-        rect()
-            .expanded()
+        let body = rect()
+            .width(Size::fill())
             .padding(16.)
             .spacing(12.)
             .child(label().title().text("Sync"))
@@ -292,6 +297,10 @@ impl Component for SyncPanel {
                 )
             })
             .maybe_child(feedback_line)
+            .maybe(devices_shown, |el| el.child(DevicesSection::new()));
+
+        // Scrolls once the device list outgrows the window.
+        ScrollView::new().expanded().child(body)
     }
 
     fn render_key(&self) -> DiffKey {

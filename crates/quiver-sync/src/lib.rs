@@ -6,15 +6,19 @@
 pub mod exchange;
 pub mod host;
 pub mod key;
+pub mod pair;
 pub mod relay;
 pub mod service;
+pub mod ticket;
 pub mod token;
 
 pub use exchange::{ALPN, ExchangeError, Exchanged, exchange};
 pub use host::{Credentials, DEFAULT_EVERY, LoadCredentials, SyncHost};
 pub use iroh::EndpointId;
 pub use key::EndpointKey;
+pub use pair::{INVITE_TTL, PAIR_ALPN, device_name};
 pub use relay::{RelayTestError, relay_mode, test_relay};
-pub use service::{PeerSync, SyncConfig, SyncError, SyncService};
+pub use service::{PeerStatus, PeerSync, SyncConfig, SyncError, SyncService};
+pub use ticket::{PairSecret, PairTicket, TicketError};
 
 pub use token::{KeyringTokens, TokenError};

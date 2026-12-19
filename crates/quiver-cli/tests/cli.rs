@@ -628,3 +628,40 @@ async fn syncing_needs_sync_turned_on() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("sync is off"), "{}", stderr(&out));
 }
+
+fn ticket() -> String {
+    quiver_sync::PairTicket {
+        id: iroh::SecretKey::generate().public(),
+        relay: None,
+        secret: quiver_sync::PairSecret::generate(),
+    }
+    .to_string()
+}
+
+#[tokio::test]
+async fn pair_rejects_text_that_is_not_a_ticket() {
+    let home = Home::new().await;
+
+    let out = home.quiver(&["pair", "hello"]);
+
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("not a Quiver pairing ticket"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[tokio::test]
+async fn pairing_needs_sync_on() {
+    let home = Home::new().await;
+
+    let join = home.quiver(&["pair", &ticket()]);
+    let invite = home.quiver(&["pair"]);
+
+    for out in [join, invite] {
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("sync is off"), "{}", stderr(&out));
+    }
+    assert!(home.store().await.peers().await.unwrap().is_empty());
+}

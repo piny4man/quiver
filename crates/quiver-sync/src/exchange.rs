@@ -110,7 +110,7 @@ where
     Ok(done)
 }
 
-async fn write_message<W, T>(send: &mut W, value: &T) -> Result<(), ExchangeError>
+pub(crate) async fn write_message<W, T>(send: &mut W, value: &T) -> Result<(), ExchangeError>
 where
     W: AsyncWrite + Unpin,
     T: Serialize,
@@ -123,7 +123,7 @@ where
     Ok(())
 }
 
-async fn read_message<R, T>(recv: &mut R) -> Result<T, ExchangeError>
+pub(crate) async fn read_message<R, T>(recv: &mut R) -> Result<T, ExchangeError>
 where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,

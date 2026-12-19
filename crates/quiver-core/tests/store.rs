@@ -174,3 +174,23 @@ async fn data_and_device_id_persist_across_reopen() {
     assert_eq!(store.device_id(), device);
     assert_eq!(store.get(id).await.unwrap().unwrap().name, "Ops");
 }
+
+/// A task stopped in the middle of a query, as when sync restarts, must not
+/// take the in-memory database with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_memory_store_survives_a_cancelled_query() {
+    let store = Store::open_in_memory().await.unwrap();
+    store.create(new_set("Work", &[])).await.unwrap();
+
+    for spins in 0..500 {
+        let busy = store.clone();
+        let task = tokio::spawn(async move { busy.peers().await });
+        for _ in 0..spins % 50 {
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        let _ = task.await;
+    }
+
+    assert_eq!(store.list().await.unwrap()[0].name, "Work");
+}

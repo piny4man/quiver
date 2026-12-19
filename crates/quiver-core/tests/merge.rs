@@ -250,3 +250,32 @@ async fn peers_are_added_updated_and_removed() {
     assert!(!store.remove_peer("aaaa").await.unwrap());
     assert_eq!(store.peers().await.unwrap(), vec![peer("bbbb", None)]);
 }
+
+#[tokio::test]
+async fn a_peer_is_renamed_and_keeps_its_relay() {
+    let store = Store::open_in_memory().await.unwrap();
+    let relay = Some(Url::parse("https://relay.example.com/").unwrap());
+    store
+        .add_peer(&Peer {
+            relay: relay.clone(),
+            ..peer("aaaa", Some("Laptop"))
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        store
+            .rename_peer("aaaa", Some("Work laptop"))
+            .await
+            .unwrap()
+    );
+    assert!(!store.rename_peer("zzzz", Some("Nobody")).await.unwrap());
+
+    assert_eq!(
+        store.peers().await.unwrap(),
+        vec![Peer {
+            relay,
+            ..peer("aaaa", Some("Work laptop"))
+        }]
+    );
+}

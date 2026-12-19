@@ -398,8 +398,14 @@ mod tests {
     use quiver_launch::Window;
     use url::Url;
 
+    use std::collections::HashMap;
+
+    use quiver_sync::PeerStatus;
+
     use super::*;
-    use crate::backend::{KeyringToken, OpenFuture, RelayFuture};
+    use crate::backend::{
+        Device, DeviceStatuses, KeyringToken, OpenFuture, PairFuture, RelayFuture,
+    };
 
     struct FakeBackend {
         /// What `list` returns: the store after a sync.
@@ -419,6 +425,42 @@ mod tests {
         forgotten: Cell<usize>,
         tested: RefCell<Vec<(Url, Option<String>)>>,
         relay_result: Result<Duration, String>,
+        /// The paired devices.
+        devices: RefCell<Vec<Device>>,
+        statuses: tokio::sync::watch::Sender<HashMap<String, PeerStatus>>,
+        /// What `invite` resolves to.
+        ticket: Result<String, String>,
+        /// Tickets redeemed, in order.
+        joined: RefCell<Vec<String>>,
+        /// The device a redeemed ticket pairs with, or why it fails.
+        join_result: Result<Device, String>,
+        copied: RefCell<Vec<String>>,
+        /// When set, tickets and pairings wait until the test calls `release`,
+        /// like the real ones that wait on the network.
+        hold: Cell<bool>,
+        held: RefCell<Vec<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl FakeBackend {
+        /// Lets every held ticket and pairing finish.
+        fn release(&self) {
+            for gate in self.held.borrow_mut().drain(..) {
+                let _ = gate.send(());
+            }
+        }
+
+        /// Resolves to `result`, after `release` when holding.
+        fn later(&self, result: Result<String, String>) -> PairFuture {
+            if !self.hold.get() {
+                return Box::pin(std::future::ready(result));
+            }
+            let (gate, opened) = tokio::sync::oneshot::channel();
+            self.held.borrow_mut().push(gate);
+            Box::pin(async move {
+                let _ = opened.await;
+                result
+            })
+        }
     }
 
     impl Default for FakeBackend {
@@ -442,6 +484,14 @@ mod tests {
                 forgotten: Cell::new(0),
                 tested: RefCell::default(),
                 relay_result: Ok(Duration::from_millis(120)),
+                devices: RefCell::default(),
+                statuses: tokio::sync::watch::Sender::new(HashMap::new()),
+                ticket: Ok(TICKET.into()),
+                joined: RefCell::default(),
+                join_result: Ok(device("ffff0000", Some("Laptop"), PeerStatus::default())),
+                copied: RefCell::default(),
+                hold: Cell::new(false),
+                held: RefCell::default(),
             }
         }
     }
@@ -523,6 +573,55 @@ mod tests {
         fn test_relay(&self, relay: Url, token: Option<String>) -> RelayFuture {
             self.tested.borrow_mut().push((relay, token));
             Box::pin(std::future::ready(self.relay_result.clone()))
+        }
+
+        fn devices(&self) -> Result<Vec<Device>, String> {
+            Ok(self.devices.borrow().clone())
+        }
+
+        fn device_statuses(&self) -> DeviceStatuses {
+            self.statuses.subscribe()
+        }
+
+        fn invite(&self) -> PairFuture {
+            self.later(self.ticket.clone())
+        }
+
+        fn join(&self, ticket: &str) -> PairFuture {
+            self.joined.borrow_mut().push(ticket.to_owned());
+            let result = self.join_result.clone().map(|device| {
+                let name = device.name.clone().unwrap_or_default();
+                self.devices.borrow_mut().push(device);
+                name
+            });
+            self.later(result)
+        }
+
+        fn rename_device(&self, id: &str, name: Option<&str>) -> Result<(), String> {
+            let mut devices = self.devices.borrow_mut();
+            let device = devices.iter_mut().find(|d| d.id == id).ok_or("gone")?;
+            device.name = name.map(str::to_owned);
+            Ok(())
+        }
+
+        fn remove_device(&self, id: &str) -> Result<(), String> {
+            self.devices.borrow_mut().retain(|d| d.id != id);
+            Ok(())
+        }
+
+        fn copy(&self, text: String) -> Result<(), String> {
+            self.copied.borrow_mut().push(text);
+            Ok(())
+        }
+    }
+
+    const TICKET: &str = "QUIVER-AEAQCAIBAEAQCAIB";
+
+    fn device(id: &str, name: Option<&str>, status: PeerStatus) -> Device {
+        Device {
+            id: id.into(),
+            name: name.map(str::to_owned),
+            status,
         }
     }
 
@@ -1294,6 +1393,228 @@ mod tests {
             &runner,
             "Could not read sync settings: database is locked"
         ));
+    }
+
+    /// Sync is on and saved, with `devices` paired.
+    fn with_devices(devices: Vec<Device>) -> FakeBackend {
+        let backend = with_token(KeyringToken::Saved);
+        backend.sync.borrow_mut().settings.enabled = true;
+        *backend.devices.borrow_mut() = devices;
+        backend
+    }
+
+    const PAIR_FIELD: &str = "Paste a ticket from the other device";
+
+    #[test]
+    fn devices_show_how_the_last_sync_went() {
+        let synced = PeerStatus {
+            last_sync: Some(chrono::Utc::now() - chrono::Duration::minutes(5)),
+            error: None,
+        };
+        let failed = PeerStatus {
+            last_sync: None,
+            error: Some("offline or out of reach".into()),
+        };
+        let (runner, _) = launch_sync(with_devices(vec![
+            device("aaaa1111", Some("Laptop"), synced),
+            device("bbbb2222", Some("Desk"), failed),
+            device("cccc3333dddd", None, PeerStatus::default()),
+        ]));
+
+        for text in [
+            "Devices",
+            "Laptop",
+            "Synced 5 min ago",
+            "Desk",
+            "Could not sync: offline or out of reach",
+            "Device cccc3333",
+            "Not synced yet",
+        ] {
+            assert!(has_text(&runner, text), "{text:?} in {:?}", texts(&runner));
+        }
+    }
+
+    #[test]
+    fn devices_wait_until_sync_is_saved_on() {
+        let (mut runner, _) = launch_sync(with_token(KeyringToken::Saved));
+        assert!(!has_text(&runner, "Add a device"));
+
+        turn_sync_on(&mut runner);
+        assert!(!has_text(&runner, "Add a device"), "not saved yet");
+
+        click(&mut runner, "Save");
+        assert!(has_text(&runner, "Devices"));
+        assert!(has_text(&runner, "No other devices yet."));
+        assert!(has_text(&runner, "Add a device"));
+    }
+
+    #[test]
+    fn adding_a_device_shows_a_ticket_to_copy() {
+        let (mut runner, backend) = launch_sync(with_devices(vec![]));
+
+        click(&mut runner, "Add a device");
+
+        assert!(has_text(&runner, TICKET), "{:?}", texts(&runner));
+        assert!(has_text(
+            &runner,
+            "Paste this ticket on the other device. It works once, for 10 minutes."
+        ));
+        click(&mut runner, "Copy");
+        assert_eq!(*backend.copied.borrow(), [TICKET]);
+        assert!(has_text(&runner, "Copied the ticket"));
+    }
+
+    #[test]
+    fn a_ticket_that_takes_a_while_still_shows_up() {
+        let (mut runner, backend) = launch_sync(with_devices(vec![]));
+        backend.hold.set(true);
+
+        click(&mut runner, "Add a device");
+        assert!(
+            has_text(&runner, "Making a ticket…"),
+            "{:?}",
+            texts(&runner)
+        );
+        backend.release();
+        runner.poll_n(Duration::from_millis(1), 3);
+
+        assert!(has_text(&runner, TICKET), "{:?}", texts(&runner));
+    }
+
+    #[test]
+    fn a_pairing_that_takes_a_while_still_finishes() {
+        let (mut runner, backend) = launch_sync(with_devices(vec![]));
+        backend.hold.set(true);
+
+        type_into(&mut runner, PAIR_FIELD, 0, 0, TICKET);
+        click(&mut runner, "Pair");
+        assert!(has_text(&runner, "Pairing…"), "{:?}", texts(&runner));
+        backend.release();
+        runner.poll_n(Duration::from_millis(1), 3);
+
+        assert!(
+            has_text(&runner, "Paired with Laptop"),
+            "{:?}",
+            texts(&runner)
+        );
+    }
+
+    #[test]
+    fn a_ticket_that_cannot_be_made_is_reported() {
+        let (mut runner, _) = launch_sync(FakeBackend {
+            ticket: Err("sync is off".into()),
+            ..with_devices(vec![])
+        });
+
+        click(&mut runner, "Add a device");
+
+        assert!(has_text(&runner, "Could not make a ticket: sync is off"));
+    }
+
+    #[test]
+    fn pairing_with_a_ticket_lists_the_device() {
+        let (mut runner, backend) = launch_sync(with_devices(vec![]));
+
+        type_into(&mut runner, PAIR_FIELD, 0, 0, &format!(" {TICKET} "));
+        click(&mut runner, "Pair");
+
+        assert_eq!(*backend.joined.borrow(), [TICKET]);
+        assert!(has_text(&runner, "Paired with Laptop"));
+        assert!(has_text(&runner, "Laptop"));
+        assert!(has_text(&runner, "Not synced yet"));
+        assert!(has_text(&runner, PAIR_FIELD), "the field is cleared");
+    }
+
+    #[test]
+    fn a_ticket_is_also_redeemed_with_enter() {
+        let (mut runner, backend) = launch_sync(with_devices(vec![]));
+
+        type_into(&mut runner, PAIR_FIELD, 0, 0, TICKET);
+        submit(&mut runner);
+
+        assert_eq!(*backend.joined.borrow(), [TICKET]);
+    }
+
+    #[test]
+    fn a_bad_or_missing_ticket_is_reported() {
+        let (mut runner, backend) = launch_sync(FakeBackend {
+            join_result: Err("this is not a Quiver pairing ticket".into()),
+            ..with_devices(vec![])
+        });
+
+        click(&mut runner, "Pair");
+        assert!(backend.joined.borrow().is_empty());
+        assert!(has_text(
+            &runner,
+            "Paste the ticket from the other device first"
+        ));
+
+        type_into(&mut runner, PAIR_FIELD, 0, 0, "hello");
+        click(&mut runner, "Pair");
+        assert!(has_text(
+            &runner,
+            "Could not pair: this is not a Quiver pairing ticket"
+        ));
+        assert!(backend.devices.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_device_can_be_renamed() {
+        let (mut runner, backend) = launch_sync(with_devices(vec![device(
+            "aaaa1111",
+            Some("Laptop"),
+            PeerStatus::default(),
+        )]));
+
+        click(&mut runner, "Rename");
+        type_into(&mut runner, "Laptop", 0, 6, "Work laptop");
+        submit(&mut runner);
+
+        assert_eq!(
+            backend.devices.borrow()[0].name.as_deref(),
+            Some("Work laptop")
+        );
+        assert!(has_text(&runner, "Work laptop"));
+        assert!(has_text(&runner, "Rename"), "back to the row");
+    }
+
+    #[test]
+    fn a_device_is_removed_after_confirming() {
+        let (mut runner, backend) = launch_sync(with_devices(vec![device(
+            "aaaa1111",
+            Some("Laptop"),
+            PeerStatus::default(),
+        )]));
+
+        click(&mut runner, "Remove");
+        assert_eq!(backend.devices.borrow().len(), 1, "asks first");
+        click(&mut runner, "Confirm remove");
+
+        assert!(backend.devices.borrow().is_empty());
+        assert!(!has_text(&runner, "Laptop"));
+        assert!(has_text(&runner, "No other devices yet."));
+    }
+
+    #[test]
+    fn the_device_list_follows_syncs() {
+        let (mut runner, backend) = launch_sync(with_devices(vec![device(
+            "aaaa1111",
+            Some("Laptop"),
+            PeerStatus::default(),
+        )]));
+        assert!(has_text(&runner, "Not synced yet"));
+
+        let synced = PeerStatus {
+            last_sync: Some(chrono::Utc::now()),
+            error: None,
+        };
+        backend.devices.borrow_mut()[0].status = synced.clone();
+        backend
+            .statuses
+            .send_replace(HashMap::from([("aaaa1111".to_owned(), synced)]));
+        runner.poll_n(Duration::from_millis(1), 3);
+
+        assert!(has_text(&runner, "Synced just now"), "{:?}", texts(&runner));
     }
 
     /// A set of `count` tabs, each with a page title, like a captured window.
