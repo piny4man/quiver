@@ -1,0 +1,21 @@
+[package]
+name = "iroh-sync-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A throwaway spike for NUKE-254. It has its own workspace so its heavy
+# dependency tree stays out of the main build.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+iroh = "1"
+iroh-blobs = "0.103"
+iroh-docs = "0.101"
+iroh-gossip = "0.101"
+iroh-mdns-address-lookup = "0.6"
+n0-future = "*"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
