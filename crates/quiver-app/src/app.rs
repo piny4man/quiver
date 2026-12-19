@@ -11,6 +11,16 @@ use uuid::Uuid;
 use crate::backend::Backend;
 use crate::editor::Editor;
 use crate::palette;
+use crate::theme::quiver_theme;
+
+/// One sidebar row: what the list shows of a set.
+#[derive(Clone, PartialEq)]
+struct SetSummary {
+    id: Uuid,
+    name: String,
+    color: Option<String>,
+    tabs: usize,
+}
 
 /// Result of the last action, shown under the set list.
 #[derive(Clone, PartialEq)]
@@ -31,16 +41,25 @@ impl QuiverApp {
 }
 
 impl App for QuiverApp {
+    #[cfg_attr(feature = "hotpath", hotpath::measure(label = "QuiverApp::render"))]
     fn render(&self) -> impl IntoElement {
-        let preferred_theme = Platform::get().current_window().preferred_theme;
-        let mut theme = use_init_theme(|| preferred_theme.peek().to_theme());
+        let theme = use_init_theme(quiver_theme);
         let mut sets = use_state(|| self.sets.clone());
         let mut selected = use_state(|| None::<Uuid>);
         let mut status = use_state(|| None::<Status>);
         let mut picking = use_state(|| None::<Vec<Window>>);
 
-        use_side_effect(move || {
-            theme.set(preferred_theme.read().to_theme());
+        // What the sidebar shows, without cloning every set's tabs.
+        let summaries = use_memo(move || {
+            sets.read()
+                .iter()
+                .map(|set| SetSummary {
+                    id: set.id,
+                    name: set.name.clone(),
+                    color: set.color.clone(),
+                    tabs: set.tabs.len(),
+                })
+                .collect::<Vec<_>>()
         });
 
         let on_new = {
@@ -110,6 +129,20 @@ impl App for QuiverApp {
                 Err(e) => status.set(Some(Status::Error(format!("Could not save: {e}")))),
             })
         };
+        let on_delete = {
+            let backend = self.backend.clone();
+            EventHandler::new(move |set: TabSet| match backend.delete(set.id) {
+                Ok(()) => {
+                    sets.write().retain(|s| s.id != set.id);
+                    selected.set_if_modified(None);
+                    status.set(Some(Status::Info(format!("Deleted {}", set.name))));
+                }
+                Err(e) => status.set(Some(Status::Error(format!(
+                    "Could not delete {}: {e}",
+                    set.name
+                )))),
+            })
+        };
         let on_open = {
             let backend = self.backend.clone();
             EventHandler::new(move |set: TabSet| {
@@ -130,8 +163,15 @@ impl App for QuiverApp {
         let current = *selected.read();
         let editing = current.and_then(|id| sets.read().iter().find(|s| s.id == id).cloned());
 
-        let rows = sets.read().clone().into_iter().map(|set| {
+        let rows = summaries.read().clone().into_iter().map(|set| {
             let id = set.id;
+            let is_selected = current == Some(id);
+            // The selected row sits on the accent; grey would not read there.
+            let caption = if is_selected {
+                colors.text_inverse
+            } else {
+                colors.text_secondary
+            };
             let on_select = move |_: Event<PressEventData>| {
                 picking.set(None);
                 selected.set(Some(id));
@@ -140,21 +180,24 @@ impl App for QuiverApp {
                 rect()
                     .horizontal()
                     .width(Size::fill())
+                    .content(Content::Flex)
                     .cross_align(Alignment::Center)
                     .spacing(10.)
                     .child(palette::dot(set.color.as_deref(), colors.border))
                     .child(
                         rect()
-                            .child(label().max_lines(1).text(set.name.clone()))
+                            .width(Size::flex(1.))
                             .child(
                                 label()
-                                    .caption()
-                                    .color(colors.text_secondary)
-                                    .text(tab_count(set.tabs.len())),
-                            ),
+                                    .width(Size::fill())
+                                    .max_lines(1)
+                                    .text_overflow(TextOverflow::Ellipsis)
+                                    .text(set.name),
+                            )
+                            .child(label().caption().color(caption).text(tab_count(set.tabs))),
                     ),
             );
-            if current == Some(id) {
+            if is_selected {
                 row.filled()
             } else {
                 row.flat()
@@ -211,7 +254,7 @@ impl App for QuiverApp {
                     )
                     .into_element()
             }
-            (None, Some(set)) => Editor::new(set.clone(), on_save, on_open)
+            (None, Some(set)) => Editor::new(set.clone(), on_save, on_open, on_delete)
                 .key(set.id)
                 .into_element(),
             (None, None) => rect()
@@ -309,7 +352,9 @@ mod tests {
         created: RefCell<Vec<TabSet>>,
         saved: RefCell<Vec<TabSet>>,
         opened: RefCell<Vec<TabSet>>,
+        deleted: RefCell<Vec<Uuid>>,
         save_error: Option<String>,
+        delete_error: Option<String>,
         windows: Result<Vec<Window>, String>,
     }
 
@@ -319,7 +364,9 @@ mod tests {
                 created: RefCell::default(),
                 saved: RefCell::default(),
                 opened: RefCell::default(),
+                deleted: RefCell::default(),
                 save_error: None,
+                delete_error: None,
                 windows: Ok(vec![]),
             }
         }
@@ -337,6 +384,14 @@ mod tests {
 
         fn capture(&self) -> Result<Vec<Window>, String> {
             self.windows.clone()
+        }
+
+        fn delete(&self, id: Uuid) -> Result<(), String> {
+            if let Some(error) = &self.delete_error {
+                return Err(error.clone());
+            }
+            self.deleted.borrow_mut().push(id);
+            Ok(())
         }
 
         fn save(&self, set: &TabSet) -> Result<TabSet, String> {
@@ -393,8 +448,12 @@ mod tests {
     }
 
     fn launch_with(backend: FakeBackend) -> (TestingRunner, Rc<FakeBackend>) {
+        launch_sets(backend, fixtures())
+    }
+
+    fn launch_sets(backend: FakeBackend, sets: Vec<TabSet>) -> (TestingRunner, Rc<FakeBackend>) {
         let backend = Rc::new(backend);
-        let app = QuiverApp::new(backend.clone(), fixtures());
+        let app = QuiverApp::new(backend.clone(), sets);
         let render = move || app.render().into_element();
         let (mut runner, ()) = TestingRunner::new(render, (1000., 800.).into(), |_| {}, 1.0);
         runner.sync_and_update();
@@ -737,5 +796,214 @@ mod tests {
         click(&mut runner, "Capture window");
         assert!(has_text(&runner, "No open window has web pages to capture"));
         assert!(backend.created.borrow().is_empty());
+    }
+
+    /// How the label showing `text` truncates, for each label showing it.
+    fn overflow_of(runner: &TestingRunner, text: &str) -> Vec<Option<TextOverflow>> {
+        runner.find_many(|_, element| {
+            let label = Label::try_downcast(element)?;
+            (label.text.as_ref() == text).then(|| label.text_style_data.text_overflow.clone())
+        })
+    }
+
+    fn count_of(runner: &TestingRunner, text: &str) -> usize {
+        texts(runner).iter().filter(|t| *t == text).count()
+    }
+
+    #[test]
+    fn a_long_set_mounts_only_the_visible_tab_rows() {
+        let (mut runner, _) = launch_sets(FakeBackend::default(), vec![long_set("Long", 500)]);
+
+        click(&mut runner, "Long");
+
+        let rows = count_of(&runner, "Remove");
+        assert!(rows > 0, "some rows are shown");
+        assert!(rows < 40, "{rows} of 500 rows mounted");
+        assert!(has_text(&runner, "Tabs (500)"));
+    }
+
+    #[test]
+    fn tab_rows_show_the_title_and_the_url() {
+        let (mut runner, _) = launch_sets(FakeBackend::default(), vec![long_set("Long", 3)]);
+
+        click(&mut runner, "Long");
+
+        let url = "https://site1.example/articles/1?ref=quiver";
+        assert!(has_text(&runner, "Page 1 of a long research session"));
+        assert!(has_text(&runner, url));
+        assert_eq!(overflow_of(&runner, url), [Some(TextOverflow::Ellipsis)]);
+        assert_eq!(
+            overflow_of(&runner, "Page 1 of a long research session"),
+            [Some(TextOverflow::Ellipsis)]
+        );
+    }
+
+    #[test]
+    fn an_untitled_tab_shows_its_host_as_the_title() {
+        let (mut runner, _) = launch();
+
+        click(&mut runner, "Work");
+
+        assert!(has_text(&runner, "a.example"), "{:?}", texts(&runner));
+        assert!(has_text(&runner, "https://a.example/"));
+    }
+
+    #[test]
+    fn long_set_names_are_cut_with_an_ellipsis() {
+        let (runner, _) = launch();
+
+        assert_eq!(overflow_of(&runner, "Work"), [Some(TextOverflow::Ellipsis)]);
+    }
+
+    #[test]
+    fn deletes_a_set_after_confirming() {
+        let sets = fixtures();
+        let work = sets[1].id;
+        let (mut runner, backend) = launch_sets(FakeBackend::default(), sets);
+        click(&mut runner, "Work");
+
+        click(&mut runner, "Delete");
+        assert!(backend.deleted.borrow().is_empty(), "asks first");
+
+        click(&mut runner, "Confirm delete");
+
+        assert_eq!(*backend.deleted.borrow(), [work]);
+        assert!(!has_text(&runner, "Work"), "{:?}", texts(&runner));
+        assert!(has_text(&runner, "Deleted Work"));
+        assert!(has_text(&runner, "Select a set or create one"));
+        assert!(has_text(&runner, "Reading"), "other sets stay");
+    }
+
+    #[test]
+    fn delete_can_be_called_off() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "Work");
+
+        click(&mut runner, "Delete");
+        click(&mut runner, "Keep");
+
+        assert!(backend.deleted.borrow().is_empty());
+        assert!(has_text(&runner, "Delete"), "back to the normal actions");
+        assert!(has_text(&runner, "2 tabs"));
+    }
+
+    #[test]
+    fn shows_delete_errors_and_keeps_the_set() {
+        let (mut runner, _) = launch_with(FakeBackend {
+            delete_error: Some("database is locked".into()),
+            ..FakeBackend::default()
+        });
+        click(&mut runner, "Work");
+
+        click(&mut runner, "Delete");
+        click(&mut runner, "Confirm delete");
+
+        assert!(has_text(
+            &runner,
+            "Could not delete Work: database is locked"
+        ));
+        assert!(has_text(&runner, "2 tabs"));
+    }
+
+    /// A set of `count` tabs, each with a page title, like a captured window.
+    fn long_set(name: &str, count: usize) -> TabSet {
+        let mut set = set(name, &[], LaunchTarget::default());
+        set.tabs = (0..count)
+            .map(|i| TabEntry {
+                position: i as u32,
+                title: Some(format!("Page {i} of a long research session")),
+                ..TabEntry::new(
+                    Url::parse(&format!("https://site{i}.example/articles/{i}?ref=quiver"))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        set
+    }
+
+    /// Times `action` plus the event, layout and paint work it causes.
+    fn timed(runner: &mut TestingRunner, what: &str, action: impl FnOnce(&mut TestingRunner)) {
+        let started = std::time::Instant::now();
+        action(runner);
+        runner.handle_events_immediately();
+        runner.sync_and_update();
+        runner.render_to_surface();
+        println!(
+            "{what:<28} {:>8.2} ms",
+            started.elapsed().as_secs_f64() * 1e3
+        );
+    }
+
+    fn center_of(runner: &TestingRunner, text: &str) -> (f64, f64) {
+        let centers = runner.find_many(|node, element| {
+            let label = Label::try_downcast(element)?;
+            (label.text.as_ref() == text).then(|| node.layout().area.center())
+        });
+        let center = centers.first().unwrap_or_else(|| panic!("no {text:?}"));
+        (center.x as f64, center.y as f64)
+    }
+
+    /// Centre of the text input showing `text`.
+    fn input_showing(runner: &TestingRunner, text: &str) -> (f64, f64) {
+        let centers = runner.find_many(|node, element| {
+            let paragraph = Paragraph::try_downcast(element)?;
+            let shown: String = paragraph.spans.iter().map(|s| s.text.as_ref()).collect();
+            (shown == text).then(|| node.layout().area.center())
+        });
+        let center = centers
+            .first()
+            .unwrap_or_else(|| panic!("no input {text:?}"));
+        (center.x as f64, center.y as f64)
+    }
+
+    /// Run with `cargo test --release -p quiver-app -- --ignored --nocapture bench`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_a_long_captured_set() {
+        let _profile = hotpath::HotpathGuardBuilder::new("bench").build();
+        let mut sets: Vec<_> = (0..60).map(|i| long_set(&format!("Set {i}"), 20)).collect();
+        sets.push(long_set("Long", 500));
+        let app = QuiverApp::new(Rc::new(FakeBackend::default()), sets);
+        let render = move || app.render().into_element();
+
+        let started = std::time::Instant::now();
+        let (mut runner, ()) = TestingRunner::new(render, (1000., 800.).into(), |_| {}, 1.0);
+        runner.sync_and_update();
+        runner.render_to_surface();
+        println!(
+            "{:<28} {:>8.2} ms",
+            "launch (61 sets)",
+            started.elapsed().as_secs_f64() * 1e3
+        );
+
+        runner.scroll((130., 400.), (0., -20_000.));
+        let long = center_of(&runner, "Long");
+        timed(&mut runner, "open the 500-tab set", |r| {
+            r.click_cursor(long)
+        });
+        let field = input_showing(&runner, "Long");
+        timed(&mut runner, "focus the name field", |r| {
+            r.click_cursor(field)
+        });
+        timed(&mut runner, "type one character", |r| r.write_text("x"));
+        timed(&mut runner, "scroll the editor", |r| {
+            r.scroll((600., 400.), (0., -2_000.))
+        });
+        runner.scroll((600., 400.), (0., 20_000.));
+        let remove = center_of(&runner, "Remove");
+        timed(&mut runner, "remove a tab", |r| r.click_cursor(remove));
+        runner.scroll((130., 400.), (0., 20_000.));
+        let first = center_of(&runner, "Set 0");
+        timed(&mut runner, "switch to a 20-tab set", |r| {
+            r.click_cursor(first)
+        });
+        assert!(
+            runner
+                .find_many(|_, e| Paragraph::try_downcast(e)
+                    .filter(|p| p.spans.iter().any(|s| s.text.as_ref() == "Set 0")))
+                .len()
+                == 1,
+            "the 20-tab set is open"
+        );
     }
 }

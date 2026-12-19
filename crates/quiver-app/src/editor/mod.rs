@@ -6,7 +6,7 @@ use freya::prelude::*;
 use quiver_core::{BrowserKind, TabSet};
 
 use crate::palette::{self, SWATCHES};
-use draft::Draft;
+use draft::{Draft, DraftTab};
 
 /// Browsers offered as a default and in "Open in…".
 const BROWSERS: [(&str, BrowserKind); 3] = [
@@ -20,21 +20,25 @@ pub struct Editor {
     set: TabSet,
     on_save: EventHandler<TabSet>,
     on_open: EventHandler<TabSet>,
+    on_delete: EventHandler<TabSet>,
     key: DiffKey,
 }
 
 impl Editor {
     /// `on_save` gets the edited set; `on_open` gets the set to launch, with
-    /// its target already decided.
+    /// its target already decided; `on_delete` gets the saved set once the
+    /// user has confirmed.
     pub fn new(
         set: TabSet,
         on_save: impl Into<EventHandler<TabSet>>,
         on_open: impl Into<EventHandler<TabSet>>,
+        on_delete: impl Into<EventHandler<TabSet>>,
     ) -> Self {
         Self {
             set,
             on_save: on_save.into(),
             on_open: on_open.into(),
+            on_delete: on_delete.into(),
             key: DiffKey::None,
         }
     }
@@ -47,12 +51,14 @@ impl KeyExt for Editor {
 }
 
 impl Component for Editor {
+    #[cfg_attr(feature = "hotpath", hotpath::measure(label = "Editor::render"))]
     fn render(&self) -> impl IntoElement {
         let mut draft = use_state(|| Draft::from_set(&self.set));
         let name = use_state(|| self.set.name.clone());
         let profile = use_state(|| self.set.target.profile.clone().unwrap_or_default());
         let mut new_url = use_state(String::new);
         let mut error = use_state(|| None::<String>);
+        let mut confirming = use_state(|| false);
         let theme = use_theme();
 
         // The draft with the text fields folded in, applied to the saved set.
@@ -115,11 +121,30 @@ impl Component for Editor {
             move |_: Event<PressEventData>| open_with(None)
         };
 
+        let on_delete = move |_: Event<PressEventData>| confirming.set(true);
+        let on_keep = move |_: Event<PressEventData>| confirming.set(false);
+        let on_confirm_delete = {
+            let on_delete = self.on_delete.clone();
+            let set = self.set.clone();
+            move |_: Event<PressEventData>| {
+                confirming.set(false);
+                on_delete.call(set.clone());
+            }
+        };
+
         let colors = theme.read().colors.clone();
-        let current = draft.read().clone();
+        // Only what the header shows; rows read the draft themselves.
+        let (color, browser, tab_total) = {
+            let current = draft.read();
+            (
+                current.color.clone(),
+                current.browser.clone(),
+                current.tabs.len(),
+            )
+        };
 
         let swatches = SWATCHES.iter().map(|(label, hex)| {
-            let selected = current.color.as_deref() == Some(*hex);
+            let selected = color.as_deref() == Some(*hex);
             let on_pick = move |_: Event<PressEventData>| {
                 let mut current = draft.write();
                 current.color = (current.color.as_deref() != Some(*hex)).then(|| hex.to_string());
@@ -146,7 +171,7 @@ impl Component for Editor {
                     .map(|(label, kind)| (*label, Some(kind.clone()))),
             )
             .map(|(label, kind)| {
-                let selected = current.browser == kind;
+                let selected = browser == kind;
                 let on_pick = {
                     let kind = kind.clone();
                     move |_: Event<PressEventData>| draft.write().browser = kind.clone()
@@ -177,109 +202,129 @@ impl Component for Editor {
                 .child(format!("Open in {label}"))
         });
 
-        let last = current.tabs.len().saturating_sub(1);
-        let tabs = current.tabs.iter().enumerate().map(|(index, tab)| {
-            let id = tab.id;
-            let on_up = move |_: Event<PressEventData>| draft.write().move_tab(id, true);
-            let on_down = move |_: Event<PressEventData>| draft.write().move_tab(id, false);
-            let on_remove = move |_: Event<PressEventData>| draft.write().remove_tab(id);
-            rect()
-                .key(id)
-                .horizontal()
-                .width(Size::fill())
-                .content(Content::Flex)
-                .cross_align(Alignment::Center)
-                .spacing(6.)
+        // While a delete waits for confirmation it takes the whole row, so
+        // nothing else can be pressed by mistake.
+        let actions = rect()
+            .horizontal()
+            .width(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(8.);
+        let actions = if *confirming.read() {
+            actions
                 .child(
                     label()
                         .width(Size::flex(1.))
-                        .max_lines(1)
-                        .text(tab.entry.url.to_string()),
+                        .color(colors.error)
+                        .text("Delete this set? It cannot be undone."),
                 )
+                .child(
+                    Button::new()
+                        .filled()
+                        .on_press(on_confirm_delete)
+                        .child("Confirm delete"),
+                )
+                .child(Button::new().outline().on_press(on_keep).child("Keep"))
+        } else {
+            actions
+                .child(Button::new().filled().on_press(on_save).child("Save"))
+                .child(Button::new().outline().on_press(on_open).child("Open"))
+                .children(open_in)
+                .child(rect().width(Size::flex(1.)))
                 .child(
                     Button::new()
                         .compact()
                         .flat()
-                        .enabled(index > 0)
-                        .on_press(on_up)
-                        .child("Up"),
+                        .on_press(on_delete)
+                        .child(label().color(colors.error).text("Delete")),
                 )
-                .child(
-                    Button::new()
-                        .compact()
-                        .flat()
-                        .enabled(index < last)
-                        .on_press(on_down)
-                        .child("Down"),
-                )
-                .child(
-                    Button::new()
-                        .compact()
-                        .flat()
-                        .on_press(on_remove)
-                        .child("Remove"),
-                )
-        });
+        };
 
-        ScrollView::new()
+        let header = rect()
             .width(Size::fill())
-            .height(Size::fill())
-            .child(
+            .spacing(12.)
+            .child(Input::new(name).placeholder("Name").width(Size::fill()))
+            .child(actions)
+            .maybe_child(
+                error
+                    .read()
+                    .clone()
+                    .map(|message| label().color(colors.error).text(message)),
+            )
+            .child(field_row(
+                "Colour",
+                colors.text_secondary,
                 rect()
+                    .horizontal()
                     .width(Size::fill())
-                    .padding(16.)
-                    .spacing(12.)
-                    .child(Input::new(name).placeholder("Name").width(Size::fill()))
-                    .child(
-                        rect()
-                            .horizontal()
-                            .spacing(8.)
-                            .child(Button::new().filled().on_press(on_save).child("Save"))
-                            .child(Button::new().outline().on_press(on_open).child("Open"))
-                            .children(open_in),
-                    )
-                    .maybe_child(
-                        error
-                            .read()
-                            .clone()
-                            .map(|message| label().color(colors.error).text(message)),
-                    )
-                    .child(section_title("Colour", colors.text_secondary))
-                    .child(
-                        rect()
-                            .horizontal()
-                            .width(Size::fill())
-                            .spacing(6.)
-                            .content(Content::wrap_spacing(6.))
-                            .children(swatches),
-                    )
-                    .child(section_title("Default browser", colors.text_secondary))
-                    .child(rect().horizontal().spacing(6.).children(default_browsers))
+                    .spacing(6.)
+                    .content(Content::wrap_spacing(6.))
+                    .children(swatches),
+            ))
+            .child(field_row(
+                "Browser",
+                colors.text_secondary,
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(6.)
+                    .children(default_browsers)
                     .child(
                         Input::new(profile)
                             .placeholder("Profile (optional)")
-                            .width(Size::fill()),
-                    )
-                    .child(section_title(
-                        format!("Tabs ({})", current.tabs.len()),
-                        colors.text_secondary,
-                    ))
-                    .children(tabs)
-                    .child(
-                        rect()
-                            .horizontal()
-                            .width(Size::fill())
-                            .content(Content::Flex)
-                            .spacing(8.)
-                            .child(
-                                Input::new(new_url)
-                                    .placeholder("Add a URL")
-                                    .width(Size::flex(1.))
-                                    .on_submit(add_tab),
-                            )
-                            .child(Button::new().on_press(on_add_press).child("Add")),
+                            .width(Size::flex(1.)),
                     ),
-            )
+            ))
+            .child(
+                rect()
+                    .horizontal()
+                    .width(Size::fill())
+                    .content(Content::Flex)
+                    .cross_align(Alignment::Center)
+                    .spacing(8.)
+                    .child(
+                        label()
+                            .width(Size::px(LABEL_WIDTH))
+                            .color(colors.text_secondary)
+                            .caption()
+                            .text(format!("Tabs ({tab_total})")),
+                    )
+                    .child(
+                        Input::new(new_url)
+                            .placeholder("Add a URL")
+                            .width(Size::flex(1.))
+                            .on_submit(add_tab),
+                    )
+                    .child(Button::new().on_press(on_add_press).child("Add")),
+            );
+
+        // Only the rows on screen are built, so a captured window with
+        // hundreds of tabs costs the same as one with ten.
+        let tabs = VirtualScrollView::new_with_data(
+            (draft, colors.text_secondary),
+            |item, (draft, secondary)| {
+                let draft = *draft;
+                let rows = draft.read();
+                let Some(tab) = rows.tabs.get(item.index) else {
+                    return rect().into_element();
+                };
+                tab_row(draft, tab, item.index, rows.tabs.len(), *secondary)
+            },
+        )
+        .length(tab_total)
+        .item_size(ROW_HEIGHT)
+        .width(Size::fill())
+        .height(Size::flex(1.));
+
+        rect()
+            .expanded()
+            .content(Content::Flex)
+            .padding(16.)
+            .spacing(12.)
+            .child(header)
+            .child(tabs)
     }
 
     fn render_key(&self) -> DiffKey {
@@ -287,6 +332,103 @@ impl Component for Editor {
     }
 }
 
-fn section_title(text: impl Into<String>, color: Color) -> impl IntoElement {
-    label().color(color).caption().text(text.into())
+/// Height of one tab row; the virtual list needs it fixed.
+const ROW_HEIGHT: f32 = 52.;
+
+/// Width of the captions on the left of the header rows.
+const LABEL_WIDTH: f32 = 64.;
+
+/// A caption on the left and the field on the right.
+fn field_row(text: &str, color: Color, field: impl IntoElement) -> impl IntoElement {
+    rect()
+        .horizontal()
+        .width(Size::fill())
+        .content(Content::Flex)
+        .cross_align(Alignment::Center)
+        .spacing(8.)
+        .child(
+            label()
+                .width(Size::px(LABEL_WIDTH))
+                .color(color)
+                .caption()
+                .text(text.to_owned()),
+        )
+        .child(rect().width(Size::flex(1.)).child(field))
+}
+
+/// One tab: its title over its URL, both cut to one line, then the actions.
+fn tab_row(
+    mut draft: State<Draft>,
+    tab: &DraftTab,
+    index: usize,
+    total: usize,
+    secondary: Color,
+) -> Element {
+    let id = tab.id;
+    let on_up = move |_: Event<PressEventData>| draft.write().move_tab(id, true);
+    let on_down = move |_: Event<PressEventData>| draft.write().move_tab(id, false);
+    let on_remove = move |_: Event<PressEventData>| draft.write().remove_tab(id);
+    let url = tab.entry.url.to_string();
+    let title = tab
+        .entry
+        .title
+        .clone()
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| tab.entry.url.host_str().map(str::to_owned))
+        .unwrap_or_else(|| url.clone());
+
+    rect()
+        .key(id)
+        .horizontal()
+        .width(Size::fill())
+        .height(Size::px(ROW_HEIGHT))
+        .content(Content::Flex)
+        .cross_align(Alignment::Center)
+        .padding((0., 4.))
+        .spacing(6.)
+        .child(
+            rect()
+                .width(Size::flex(1.))
+                .spacing(2.)
+                .child(
+                    label()
+                        .width(Size::fill())
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .text(title),
+                )
+                .child(
+                    label()
+                        .width(Size::fill())
+                        .max_lines(1)
+                        .text_overflow(TextOverflow::Ellipsis)
+                        .caption()
+                        .color(secondary)
+                        .text(url),
+                ),
+        )
+        .child(
+            Button::new()
+                .compact()
+                .flat()
+                .enabled(index > 0)
+                .on_press(on_up)
+                .child("Up"),
+        )
+        .child(
+            Button::new()
+                .compact()
+                .flat()
+                .enabled(index + 1 < total)
+                .on_press(on_down)
+                .child("Down"),
+        )
+        .child(
+            Button::new()
+                .compact()
+                .flat()
+                .on_press(on_remove)
+                .child("Remove"),
+        )
+        .into_element()
 }
