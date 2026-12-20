@@ -5,6 +5,8 @@ pub mod draft;
 use freya::prelude::*;
 use quiver_core::{BrowserKind, TabSet};
 
+use crate::icons::{Icon, IconButton};
+use crate::layout::{GAP, GAP_SECTION, GAP_SMALL, GAP_TIGHT, LABEL_WIDTH, PAGE_PADDING, field_row};
 use crate::palette::{self, SWATCHES};
 use draft::{Draft, DraftTab};
 
@@ -59,6 +61,7 @@ impl Component for Editor {
         let mut new_url = use_state(String::new);
         let mut error = use_state(|| None::<String>);
         let mut confirming = use_state(|| false);
+        let mut menu_open = use_state(|| false);
         let theme = use_theme();
 
         // The draft with the text fields folded in, applied to the saved set.
@@ -120,6 +123,8 @@ impl Component for Editor {
             let mut open_with = open_with.clone();
             move |_: Event<PressEventData>| open_with(None)
         };
+        let on_toggle_menu = move |_: Event<PressEventData>| menu_open.toggle();
+        let on_close_menu = move |_| menu_open.set(false);
 
         let on_delete = move |_: Event<PressEventData>| confirming.set(true);
         let on_keep = move |_: Event<PressEventData>| confirming.set(false);
@@ -149,19 +154,12 @@ impl Component for Editor {
                 let mut current = draft.write();
                 current.color = (current.color.as_deref() != Some(*hex)).then(|| hex.to_string());
             };
-            let button = Button::new().key(*hex).compact().on_press(on_pick).child(
-                rect()
-                    .horizontal()
-                    .center()
-                    .spacing(6.)
-                    .child(palette::dot(Some(hex), colors.border))
-                    .child(*label),
-            );
-            if selected {
-                button.filled()
-            } else {
-                button.outline()
-            }
+            Chip::new()
+                .key(*hex)
+                .selected(selected)
+                .on_press(on_pick)
+                .child(palette::dot(Some(hex), colors.border))
+                .child(*label)
         });
 
         let default_browsers = std::iter::once(("System default", None))
@@ -176,31 +174,42 @@ impl Component for Editor {
                     let kind = kind.clone();
                     move |_: Event<PressEventData>| draft.write().browser = kind.clone()
                 };
-                let button = Button::new()
+                Chip::new()
                     .key(label)
-                    .compact()
+                    .selected(selected)
                     .on_press(on_pick)
-                    .child(label);
-                if selected {
-                    button.filled()
-                } else {
-                    button.outline()
-                }
+                    .child(label)
             });
 
         let open_in = BROWSERS.iter().map(|(label, kind)| {
             let on_open_in = {
                 let mut open_with = open_with.clone();
                 let kind = kind.clone();
-                move |_: Event<PressEventData>| open_with(Some(kind.clone()))
+                move |_: Event<PressEventData>| {
+                    menu_open.set(false);
+                    open_with(Some(kind.clone()));
+                }
             };
-            Button::new()
+            MenuButton::new()
                 .key(*label)
-                .compact()
-                .outline()
                 .on_press(on_open_in)
-                .child(format!("Open in {label}"))
+                .child(*label)
         });
+        // The menu hangs from a zero-size anchor under its button, the way
+        // Freya's Select places its list.
+        let open_in_menu = rect()
+            .child(
+                Button::new()
+                    .outline()
+                    .on_press(on_toggle_menu)
+                    .child("Open in…"),
+            )
+            .maybe_child(menu_open().then(|| {
+                rect()
+                    .width(Size::px(0.))
+                    .height(Size::px(0.))
+                    .child(Menu::new().on_close(on_close_menu).children(open_in))
+            }));
 
         // While a delete waits for confirmation it takes the whole row, so
         // nothing else can be pressed by mistake.
@@ -209,7 +218,7 @@ impl Component for Editor {
             .width(Size::fill())
             .content(Content::Flex)
             .cross_align(Alignment::Center)
-            .spacing(8.);
+            .spacing(GAP);
         let actions = if *confirming.read() {
             actions
                 .child(
@@ -227,9 +236,9 @@ impl Component for Editor {
                 .child(Button::new().outline().on_press(on_keep).child("Keep"))
         } else {
             actions
-                .child(Button::new().filled().on_press(on_save).child("Save"))
-                .child(Button::new().outline().on_press(on_open).child("Open"))
-                .children(open_in)
+                .child(Button::new().filled().on_press(on_open).child("Open"))
+                .child(open_in_menu)
+                .child(Button::new().outline().on_press(on_save).child("Save"))
                 .child(rect().width(Size::flex(1.)))
                 .child(
                     Button::new()
@@ -242,7 +251,7 @@ impl Component for Editor {
 
         let header = rect()
             .width(Size::fill())
-            .spacing(12.)
+            .spacing(GAP_SECTION)
             .child(Input::new(name).placeholder("Name").width(Size::fill()))
             .child(actions)
             .maybe_child(
@@ -257,8 +266,8 @@ impl Component for Editor {
                 rect()
                     .horizontal()
                     .width(Size::fill())
-                    .spacing(6.)
-                    .content(Content::wrap_spacing(6.))
+                    .spacing(GAP_SMALL)
+                    .content(Content::wrap_spacing(GAP_SMALL))
                     .children(swatches),
             ))
             .child(field_row(
@@ -267,15 +276,16 @@ impl Component for Editor {
                 rect()
                     .horizontal()
                     .width(Size::fill())
-                    .content(Content::Flex)
-                    .cross_align(Alignment::Center)
-                    .spacing(6.)
-                    .children(default_browsers)
-                    .child(
-                        Input::new(profile)
-                            .placeholder("Profile (optional)")
-                            .width(Size::flex(1.)),
-                    ),
+                    .spacing(GAP_SMALL)
+                    .content(Content::wrap_spacing(GAP_SMALL))
+                    .children(default_browsers),
+            ))
+            .child(field_row(
+                "Profile",
+                colors.text_secondary,
+                Input::new(profile)
+                    .placeholder("Optional")
+                    .width(Size::fill()),
             ))
             .child(
                 rect()
@@ -283,7 +293,7 @@ impl Component for Editor {
                     .width(Size::fill())
                     .content(Content::Flex)
                     .cross_align(Alignment::Center)
-                    .spacing(8.)
+                    .spacing(GAP)
                     .child(
                         label()
                             .width(Size::px(LABEL_WIDTH))
@@ -321,8 +331,8 @@ impl Component for Editor {
         rect()
             .expanded()
             .content(Content::Flex)
-            .padding(16.)
-            .spacing(12.)
+            .padding(PAGE_PADDING)
+            .spacing(GAP_SECTION)
             .child(header)
             .child(tabs)
     }
@@ -334,27 +344,6 @@ impl Component for Editor {
 
 /// Height of one tab row; the virtual list needs it fixed.
 const ROW_HEIGHT: f32 = 52.;
-
-/// Width of the captions on the left of the header rows.
-const LABEL_WIDTH: f32 = 64.;
-
-/// A caption on the left and the field on the right.
-fn field_row(text: &str, color: Color, field: impl IntoElement) -> impl IntoElement {
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(8.)
-        .child(
-            label()
-                .width(Size::px(LABEL_WIDTH))
-                .color(color)
-                .caption()
-                .text(text.to_owned()),
-        )
-        .child(rect().width(Size::flex(1.)).child(field))
-}
 
 /// One tab: its title over its URL, both cut to one line, then the actions.
 fn tab_row(
@@ -384,12 +373,12 @@ fn tab_row(
         .height(Size::px(ROW_HEIGHT))
         .content(Content::Flex)
         .cross_align(Alignment::Center)
-        .padding((0., 4.))
-        .spacing(6.)
+        .padding((0., GAP_SMALL))
+        .spacing(GAP_SMALL)
         .child(
             rect()
                 .width(Size::flex(1.))
-                .spacing(2.)
+                .spacing(GAP_TIGHT)
                 .child(
                     label()
                         .width(Size::fill())
@@ -407,28 +396,8 @@ fn tab_row(
                         .text(url),
                 ),
         )
-        .child(
-            Button::new()
-                .compact()
-                .flat()
-                .enabled(index > 0)
-                .on_press(on_up)
-                .child("Up"),
-        )
-        .child(
-            Button::new()
-                .compact()
-                .flat()
-                .enabled(index + 1 < total)
-                .on_press(on_down)
-                .child("Down"),
-        )
-        .child(
-            Button::new()
-                .compact()
-                .flat()
-                .on_press(on_remove)
-                .child("Remove"),
-        )
+        .child(IconButton::new(Icon::Up, "Move up", on_up).enabled(index > 0))
+        .child(IconButton::new(Icon::Down, "Move down", on_down).enabled(index + 1 < total))
+        .child(IconButton::new(Icon::Remove, "Remove tab", on_remove))
         .into_element()
 }

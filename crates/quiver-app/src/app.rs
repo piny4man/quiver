@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::backend::{Backend, CaptureError, SyncState};
 use crate::desktop;
 use crate::editor::Editor;
+use crate::layout::{GAP, GAP_LARGE, GAP_SMALL, PAGE_PADDING, PANEL_PADDING};
 use crate::palette;
 use crate::sync::SyncPanel;
 use crate::sync_indicator::SyncIndicator;
@@ -253,7 +254,7 @@ impl App for QuiverApp {
                     .width(Size::fill())
                     .content(Content::Flex)
                     .cross_align(Alignment::Center)
-                    .spacing(10.)
+                    .spacing(GAP)
                     .child(palette::dot(set.color.as_deref(), colors.border))
                     .child(
                         rect()
@@ -286,8 +287,8 @@ impl App for QuiverApp {
                 .width(Size::fill())
                 .content(Content::Flex)
                 .cross_align(Alignment::Center)
-                .padding((8., 8., 8., 16.))
-                .spacing(8.)
+                .padding((GAP, GAP, GAP, PAGE_PADDING))
+                .spacing(GAP)
                 .background(colors.surface_primary)
                 .child(label().width(Size::flex(1.)).color(color).text(text))
                 .child(
@@ -328,13 +329,13 @@ impl App for QuiverApp {
                 rect()
                     .expanded()
                     .content(Content::Flex)
-                    .padding(16.)
-                    .spacing(8.)
+                    .padding(PAGE_PADDING)
+                    .spacing(GAP)
                     .child(label().title().text("Pick a window to save as a set"))
                     .child(
                         ScrollView::new()
                             .height(Size::flex(1.))
-                            .spacing(4.)
+                            .spacing(GAP_SMALL)
                             .children(rows),
                     )
                     .child(
@@ -366,7 +367,7 @@ impl App for QuiverApp {
                 rect()
                     .expanded()
                     .center()
-                    .spacing(8.)
+                    .spacing(GAP)
                     .child(label().title().text(found))
                     .child(label().text(format!(
                         "Quiver can capture tabs from {}.",
@@ -384,7 +385,7 @@ impl App for QuiverApp {
                     rect()
                         .width(Size::px(200.))
                         .cross_align(Alignment::Center)
-                        .spacing(6.)
+                        .spacing(GAP_SMALL)
                         .child(button.child(text))
                         .child(
                             label()
@@ -397,7 +398,7 @@ impl App for QuiverApp {
                 rect()
                     .expanded()
                     .center()
-                    .spacing(16.)
+                    .spacing(GAP_LARGE)
                     .child(
                         SvgViewer::new(desktop::SVG)
                             .width(Size::px(96.))
@@ -411,7 +412,7 @@ impl App for QuiverApp {
                     .child(
                         rect()
                             .horizontal()
-                            .spacing(16.)
+                            .spacing(GAP_LARGE)
                             .child(start(
                                 Button::new().filled().on_press(on_new.clone()),
                                 "New set",
@@ -428,7 +429,7 @@ impl App for QuiverApp {
             (Pane::Set(_) | Pane::Empty, _) => rect()
                 .expanded()
                 .center()
-                .spacing(16.)
+                .spacing(GAP_LARGE)
                 .child(
                     SvgViewer::new(desktop::SVG)
                         .width(Size::px(96.))
@@ -454,8 +455,8 @@ impl App for QuiverApp {
                     .width(Size::px(260.))
                     .height(Size::fill())
                     .content(Content::Flex)
-                    .padding(12.)
-                    .spacing(8.)
+                    .padding(PANEL_PADDING)
+                    .spacing(GAP)
                     .background(colors.surface_primary)
                     .child(
                         Button::new()
@@ -475,7 +476,7 @@ impl App for QuiverApp {
                     .child(
                         ScrollView::new()
                             .height(Size::flex(1.))
-                            .spacing(4.)
+                            .spacing(GAP_SMALL)
                             .children(rows),
                     )
                     .child(SyncIndicator::new(EventHandler::new({
@@ -966,8 +967,8 @@ mod tests {
         let (mut runner, backend) = launch();
         click(&mut runner, "Work");
 
-        click_nth(&mut runner, "Down", 0);
-        click_nth(&mut runner, "Remove", 1);
+        click_icon(&mut runner, "Move down", 0);
+        click_icon(&mut runner, "Remove tab", 1);
         click(&mut runner, "Save");
 
         let urls: Vec<_> = last_saved(&backend)
@@ -1029,12 +1030,156 @@ mod tests {
         let (mut runner, backend) = launch();
         click(&mut runner, "Work");
 
-        click(&mut runner, "Open in Brave");
+        assert!(
+            !has_text(&runner, "Open in Brave"),
+            "browsers wait in a menu"
+        );
+        click(&mut runner, "Open in…");
+        // The menu sits above the browser chips, so it comes first.
+        click_nth(&mut runner, "Brave", 0);
 
         let opened = backend.opened.borrow();
         assert_eq!(opened[0].target.browser, Some(BrowserKind::Brave));
         assert_eq!(opened[0].target.profile, None);
         assert!(backend.saved.borrow().is_empty());
+    }
+
+    /// Background and text colour of the element whose own label shows
+    /// `text`, such as a button or a chip.
+    fn look_of(runner: &TestingRunner, text: &str) -> (Option<Color>, Option<Color>) {
+        let found = runner.find(|node, element| {
+            let rect = Rect::try_downcast(element)?;
+            let shows = node.children().iter().any(|child| {
+                Label::try_downcast(child.element().as_ref()).is_some_and(|l| l.text == text)
+            });
+            let solid = |fill: &Fill| match fill {
+                Fill::Color(color) => Some(*color),
+                _ => None,
+            };
+            shows.then(|| {
+                (
+                    solid(&rect.style.background),
+                    rect.text_style_data.color.as_ref().and_then(solid),
+                )
+            })
+        });
+        found.unwrap_or_else(|| panic!("nothing shows {text:?}"))
+    }
+
+    /// Centre and colour of each icon button whose accessible name is `alt`.
+    fn icons(runner: &TestingRunner, alt: &str) -> Vec<((f64, f64), Color)> {
+        runner.find_many(|node, element| {
+            let rect = Rect::try_downcast(element)?;
+            (rect.accessibility.builder.label() == Some(alt)).then(|| {
+                let center = node.layout().area.center();
+                let color = match rect.text_style_data.color {
+                    Some(Fill::Color(color)) => color,
+                    _ => panic!("{alt:?} has no colour"),
+                };
+                ((center.x as f64, center.y as f64), color)
+            })
+        })
+    }
+
+    fn click_icon(runner: &mut TestingRunner, alt: &str, nth: usize) {
+        let center = icons(runner, alt)
+            .get(nth)
+            .unwrap_or_else(|| panic!("no #{nth} {alt:?} icon"))
+            .0;
+        runner.click_cursor(center);
+        runner.poll_n(Duration::from_millis(1), 3);
+    }
+
+    /// Moves the pointer off every control, so nothing shows its hover look.
+    fn hover_nothing(runner: &mut TestingRunner) {
+        runner.move_cursor((999., 799.));
+        runner.poll_n(Duration::from_millis(1), 3);
+    }
+
+    #[test]
+    fn open_is_the_main_action() {
+        let (mut runner, _) = launch();
+        click(&mut runner, "Work");
+        hover_nothing(&mut runner);
+
+        assert_eq!(look_of(&runner, "Open").0, Some(crate::theme::ACCENT));
+        assert_ne!(look_of(&runner, "Save").0, Some(crate::theme::ACCENT));
+        assert!(has_text(&runner, "Open in…"));
+    }
+
+    #[test]
+    fn colour_and_browser_options_are_chips() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "Work");
+        hover_nothing(&mut runner);
+
+        // Selected: filled with the accent. Not selected: plain text, not
+        // accent text that reads as a link.
+        assert_eq!(look_of(&runner, "Zen").0, Some(crate::theme::ACCENT));
+        for option in ["Firefox", "Blue"] {
+            let (background, text) = look_of(&runner, option);
+            assert_ne!(background, Some(crate::theme::ACCENT), "{option}");
+            assert_ne!(
+                text,
+                Some(crate::theme::ACCENT),
+                "{option} looks like a link"
+            );
+        }
+
+        click(&mut runner, "Firefox");
+        hover_nothing(&mut runner);
+
+        assert_eq!(look_of(&runner, "Firefox").0, Some(crate::theme::ACCENT));
+        assert_ne!(look_of(&runner, "Zen").0, Some(crate::theme::ACCENT));
+        click(&mut runner, "Save");
+        assert_eq!(
+            last_saved(&backend).target.browser,
+            Some(BrowserKind::Firefox)
+        );
+    }
+
+    #[test]
+    fn the_profile_field_has_a_label() {
+        let (mut runner, _) = launch();
+        click(&mut runner, "Work");
+
+        assert!(has_text(&runner, "Profile"));
+    }
+
+    #[test]
+    fn tab_actions_are_icon_buttons_and_dim_when_disabled() {
+        let (mut runner, _) = launch();
+        click(&mut runner, "Work");
+
+        let up = icons(&runner, "Move up");
+        let down = icons(&runner, "Move down");
+        assert_eq!((up.len(), down.len()), (2, 2), "one of each per tab");
+        assert_eq!(icons(&runner, "Remove tab").len(), 2);
+        assert!(!has_text(&runner, "Up"), "no text buttons");
+
+        // The first tab cannot move up, the last cannot move down.
+        let (dim, lit) = (up[0].1, up[1].1);
+        assert!(
+            u16::from(dim.r()) * 2 < u16::from(lit.r()),
+            "disabled {dim:?} vs enabled {lit:?}"
+        );
+        assert_eq!(down[1].1, dim);
+        assert_eq!(down[0].1, lit);
+    }
+
+    #[test]
+    fn device_actions_are_the_same_icon_buttons_as_the_editor() {
+        let (runner, _) = launch_sync(with_devices(vec![device(
+            "aaaa1111",
+            Some("Laptop"),
+            PeerStatus::default(),
+        )]));
+
+        let rename = icons(&runner, "Rename device");
+        let remove = icons(&runner, "Remove device");
+        assert_eq!((rename.len(), remove.len()), (1, 1));
+        assert!(!has_text(&runner, "Rename"));
+        assert_eq!(rename[0].1, remove[0].1, "one icon colour");
     }
 
     #[test]
@@ -1274,17 +1419,13 @@ mod tests {
         })
     }
 
-    fn count_of(runner: &TestingRunner, text: &str) -> usize {
-        texts(runner).iter().filter(|t| *t == text).count()
-    }
-
     #[test]
     fn a_long_set_mounts_only_the_visible_tab_rows() {
         let (mut runner, _) = launch_sets(FakeBackend::default(), vec![long_set("Long", 500)]);
 
         click(&mut runner, "Long");
 
-        let rows = count_of(&runner, "Remove");
+        let rows = icons(&runner, "Remove tab").len();
         assert!(rows > 0, "some rows are shown");
         assert!(rows < 40, "{rows} of 500 rows mounted");
         assert!(has_text(&runner, "Tabs (500)"));
@@ -1952,7 +2093,7 @@ mod tests {
             PeerStatus::default(),
         )]));
 
-        click(&mut runner, "Rename");
+        click_icon(&mut runner, "Rename device", 0);
         type_into(&mut runner, "Laptop", 0, 6, "Work laptop");
         submit(&mut runner);
 
@@ -1961,7 +2102,7 @@ mod tests {
             Some("Work laptop")
         );
         assert!(has_text(&runner, "Work laptop"));
-        assert!(has_text(&runner, "Rename"), "back to the row");
+        assert_eq!(icons(&runner, "Rename device").len(), 1, "back to the row");
     }
 
     #[test]
@@ -1972,7 +2113,7 @@ mod tests {
             PeerStatus::default(),
         )]));
 
-        click(&mut runner, "Remove");
+        click_icon(&mut runner, "Remove device", 0);
         assert_eq!(backend.devices.borrow().len(), 1, "asks first");
         click(&mut runner, "Confirm remove");
 
@@ -2126,7 +2267,7 @@ mod tests {
             r.scroll((600., 400.), (0., -2_000.))
         });
         runner.scroll((600., 400.), (0., 20_000.));
-        let remove = center_of(&runner, "Remove");
+        let remove = icons(&runner, "Remove tab")[0].0;
         timed(&mut runner, "remove a tab", |r| r.click_cursor(remove));
         runner.scroll((130., 400.), (0., 20_000.));
         let first = center_of(&runner, "Set 0");

@@ -11,9 +11,7 @@ use url::Url;
 
 use crate::backend::{Backend, KeyringToken, SyncState};
 use crate::devices::DevicesSection;
-
-/// Width of the captions on the left of the field rows.
-const LABEL_WIDTH: f32 = 64.;
+use crate::layout::{GAP, GAP_SECTION, GAP_SMALL, PAGE_PADDING, PANEL_PADDING, field_row};
 
 /// The last thing the panel did, shown under the buttons.
 #[derive(Clone, PartialEq)]
@@ -195,7 +193,7 @@ impl Component for SyncPanel {
         };
         let token_row = match shown_step {
             TokenStep::Ask | TokenStep::Change => rect()
-                .spacing(4.)
+                .spacing(GAP_SMALL)
                 .child(field_row(
                     "Token",
                     colors.text_secondary,
@@ -208,7 +206,7 @@ impl Component for SyncPanel {
                     rect()
                         .horizontal()
                         .cross_align(Alignment::Center)
-                        .spacing(8.)
+                        .spacing(GAP)
                         .child(caption(
                             "Quiver asks for it once and keeps it in the system keyring.",
                         ))
@@ -226,7 +224,7 @@ impl Component for SyncPanel {
             TokenStep::Saved if *confirming_removal.read() => rect()
                 .horizontal()
                 .cross_align(Alignment::Center)
-                .spacing(8.)
+                .spacing(GAP)
                 .child(
                     label()
                         .color(colors.error)
@@ -250,7 +248,7 @@ impl Component for SyncPanel {
             TokenStep::Saved => rect()
                 .horizontal()
                 .cross_align(Alignment::Center)
-                .spacing(8.)
+                .spacing(GAP)
                 .child(caption("A token is saved in the system keyring."))
                 .child(
                     Button::new()
@@ -281,8 +279,8 @@ impl Component for SyncPanel {
 
         let body = rect()
             .width(Size::fill())
-            .padding(16.)
-            .spacing(12.)
+            .padding(PAGE_PADDING)
+            .spacing(GAP_SECTION)
             .child(label().title().text("Sync"))
             .map(no_keyring, |el, why| {
                 el.child(keyring_warning(&why, colors.warning, colors.text_secondary))
@@ -291,7 +289,7 @@ impl Component for SyncPanel {
                 rect()
                     .horizontal()
                     .cross_align(Alignment::Center)
-                    .spacing(8.)
+                    .spacing(GAP)
                     .child(Switch::new(enabled).enabled(keyring_ok))
                     .child("Sync with my other devices"),
             )
@@ -311,7 +309,7 @@ impl Component for SyncPanel {
                 el.child(
                     rect()
                         .horizontal()
-                        .spacing(8.)
+                        .spacing(GAP)
                         .child(Button::new().filled().on_press(on_save).child("Save"))
                         .maybe(on, |el| {
                             el.child(
@@ -340,8 +338,8 @@ impl Component for SyncPanel {
 fn keyring_warning(why: &str, accent: Color, text: Color) -> impl IntoElement {
     rect()
         .width(Size::fill())
-        .padding(12.)
-        .spacing(4.)
+        .padding(PANEL_PADDING)
+        .spacing(GAP_SMALL)
         .corner_radius(8.)
         .border(Border::new().fill(accent).width(1.))
         .child(label().color(accent).text("No system keyring"))
@@ -349,23 +347,6 @@ fn keyring_warning(why: &str, accent: Color, text: Color) -> impl IntoElement {
             "Sync needs the system keyring to keep the relay token safe ({why}). \
              Install or unlock a keyring, such as GNOME Keyring or KWallet, then open this screen again."
         )))
-}
-
-fn field_row(text: &str, color: Color, field: impl IntoElement) -> impl IntoElement {
-    rect()
-        .horizontal()
-        .width(Size::fill())
-        .content(Content::Flex)
-        .cross_align(Alignment::Center)
-        .spacing(8.)
-        .child(
-            label()
-                .width(Size::px(LABEL_WIDTH))
-                .color(color)
-                .caption()
-                .text(text.to_owned()),
-        )
-        .child(rect().width(Size::flex(1.)).child(field))
 }
 
 /// The relay URL as typed: empty means no relay; a bare host means https.
