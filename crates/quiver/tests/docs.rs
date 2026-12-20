@@ -52,6 +52,21 @@ fn the_changelog_has_notes_for_this_version() {
     );
 }
 
+/// The release installer only copies the binaries; `install.sh` also adds
+/// the launcher entry, so it is the command the README gives.
+#[test]
+fn the_readme_installs_with_the_script_that_adds_the_launcher_entry() {
+    let readme = read("README.md");
+    assert!(
+        readme.contains("/main/install.sh | sh"),
+        "README does not install with install.sh"
+    );
+    assert!(
+        !readme.contains("quiver-installer.sh | sh"),
+        "README still runs the release installer directly"
+    );
+}
+
 #[test]
 fn maintainer_steps_live_in_contributing_not_the_readme() {
     let readme = read("README.md");
