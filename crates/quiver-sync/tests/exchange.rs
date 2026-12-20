@@ -2,7 +2,10 @@
 
 use quiver_core::{NewTabSet, Store, TabEntry, TabSet};
 use quiver_sync::{ExchangeError, Exchanged, exchange};
-use tokio::io::{AsyncWriteExt, duplex, split};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf, duplex, split};
 use url::Url;
 
 async fn store() -> Store {
@@ -209,4 +212,45 @@ async fn random_edits_and_syncs_always_converge() {
             assert_eq!(everything(other).await, first, "seed {seed}");
         }
     }
+}
+
+/// A reader whose end of stream arrives as an error, the way a connection
+/// the peer has already closed looks.
+struct CutAtEnd<R>(R);
+
+impl<R: AsyncRead + Unpin> AsyncRead for CutAtEnd<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        match Pin::new(&mut self.0).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) if buf.filled().len() == before && buf.remaining() > 0 => {
+                Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+            }
+            other => other,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cut_after_the_merge_keeps_what_was_applied() {
+    let (a, b) = (store().await, store().await);
+    create(&b, "Home").await;
+    let (left, right) = duplex(64 * 1024);
+    let (left_recv, left_send) = split(left);
+    let (right_recv, right_send) = split(right);
+
+    let (a_result, b_result) = tokio::join!(
+        exchange(&a, CutAtEnd(left_recv), left_send),
+        exchange(&b, right_recv, right_send)
+    );
+
+    b_result.unwrap();
+    let ExchangeError::Unconfirmed(done) = a_result.unwrap_err() else {
+        panic!("a cut after the merge is reported as unconfirmed");
+    };
+    assert_eq!(done.applied, 1);
+    assert_eq!(everything(&a).await.len(), 1);
 }

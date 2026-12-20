@@ -78,7 +78,7 @@ async fn paired_devices_swap_their_sets() {
     trust(&b, &a).await;
     create(&a.store, "Work").await;
     create(&b.store, "Home").await;
-    let b_changes = b.sync.changes();
+    let mut b_changes = b.sync.changes();
 
     let report = timeout(WAIT, a.sync.sync_now()).await.unwrap();
 
@@ -87,7 +87,12 @@ async fn paired_devices_swap_their_sets() {
     assert_eq!((exchanged.sent, exchanged.applied), (1, 1));
     assert_eq!(names(&a.store).await, ["Home", "Work"]);
     assert_eq!(names(&b.store).await, ["Home", "Work"]);
-    assert!(b_changes.has_changed().unwrap(), "b is told to reload");
+    // b signals once its side of the exchange ends, which can be just after
+    // a has read b's answer and returned.
+    timeout(WAIT, b_changes.changed())
+        .await
+        .expect("b is told to reload")
+        .unwrap();
     assert_eq!(*a.sync.changes().borrow(), 1);
 
     a.sync.shutdown().await;

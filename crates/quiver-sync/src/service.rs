@@ -301,8 +301,22 @@ async fn dial(endpoint: &Endpoint, shared: &Shared, peer: &Peer) -> Result<Excha
             shared.record(exchanged);
             Ok(exchanged)
         }
-        Err(e) => Err(refusal(&conn).unwrap_or(e.into())),
+        Err(e) => {
+            if let ExchangeError::Unconfirmed(done) = e {
+                // The store changed even though the peer did not confirm.
+                shared.record(done);
+            }
+            Err(refusal(&conn).unwrap_or(e.into()))
+        }
     }
+}
+
+/// Whether the peer closed the connection because the exchange was done.
+fn closed_done(conn: &Connection) -> bool {
+    matches!(
+        conn.close_reason(),
+        Some(ConnectionError::ApplicationClosed(close)) if close.error_code == VarInt::from_u32(DONE)
+    )
 }
 
 /// `Refused` when the peer closed the connection because it does not know us.
@@ -383,9 +397,18 @@ impl ProtocolHandler for Acceptor {
         }
         let (send, recv) = conn.accept_bi().await.map_err(AcceptError::from_err)?;
         let running = shared.running();
-        let exchanged = exchange(&shared.store, recv, send)
-            .await
-            .map_err(AcceptError::from_err)?;
+        let exchanged = match exchange(&shared.store, recv, send).await {
+            Ok(done) => done,
+            // The dialer closes once it has read our end, and that close can
+            // arrive before the end of its own stream.
+            Err(ExchangeError::Unconfirmed(done)) if closed_done(&conn) => done,
+            Err(e) => {
+                if let ExchangeError::Unconfirmed(done) = e {
+                    shared.record(done);
+                }
+                return Err(AcceptError::from_err(e));
+            }
+        };
         shared.record(exchanged);
         shared.synced(&remote, Ok(()));
         drop(running);

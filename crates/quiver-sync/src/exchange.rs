@@ -7,6 +7,8 @@
 //! 3. Merge what arrived: last write wins per set.
 //! 4. Close the sending side and wait for the peer to close too. The peer
 //!    closes only after step 3, so once this returns both sides are done.
+//!    If the connection drops here instead, the merge has already happened:
+//!    [`ExchangeError::Unconfirmed`] carries what it did.
 //!
 //! Stamps are a few dozen bytes per set, so even hundreds of sets cost a few KB.
 //! Each message is a big-endian `u32` length followed by that much JSON.
@@ -49,6 +51,10 @@ pub enum ExchangeError {
     Decode(String),
     #[error("store error: {0}")]
     Store(#[from] quiver_core::Error),
+    /// The sets were merged, but the connection dropped before the peer
+    /// confirmed it was done too.
+    #[error("the connection dropped before the device confirmed the sync")]
+    Unconfirmed(Exchanged),
 }
 
 /// Runs one exchange with a peer over `recv` and `send`. See the module docs.
@@ -104,10 +110,16 @@ where
         }
     }
 
-    send.shutdown().await?;
-    let mut rest = [0u8; 64];
-    while recv.read(&mut rest).await? > 0 {}
-    Ok(done)
+    let confirmed = async {
+        send.shutdown().await?;
+        let mut rest = [0u8; 64];
+        while recv.read(&mut rest).await? > 0 {}
+        Ok::<_, std::io::Error>(())
+    }
+    .await;
+    confirmed
+        .map(|()| done)
+        .map_err(|_| ExchangeError::Unconfirmed(done))
 }
 
 pub(crate) async fn write_message<W, T>(send: &mut W, value: &T) -> Result<(), ExchangeError>
