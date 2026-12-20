@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::backend::{Backend, CaptureError, SyncState};
 use crate::desktop;
 use crate::editor::Editor;
+use crate::icons::{self, Icon};
 use crate::layout::{GAP, GAP_LARGE, GAP_SMALL, PAGE_PADDING, PANEL_PADDING};
 use crate::palette;
 use crate::shortcuts::{self, Shortcut};
@@ -208,7 +209,7 @@ impl App for QuiverApp {
                     if search.is_focused() {
                         filter.set(String::new());
                     }
-                    if matches!(*pane.peek(), Pane::Picking(_)) {
+                    if matches!(*pane.peek(), Pane::Picking(_) | Pane::Sync(_)) {
                         pane.set(Pane::Empty);
                     }
                     return;
@@ -304,14 +305,24 @@ impl App for QuiverApp {
         .item_size(SET_ROW_HEIGHT + GAP_SMALL)
         .width(Size::fill())
         .height(Size::flex(1.));
-        let no_match = (matches == 0 && !sets.read().is_empty()).then(|| {
-            label()
+        // The list, or what stands in for it, takes the free height so the
+        // sync controls stay at the bottom.
+        let set_list = if matches > 0 {
+            set_list.into_element()
+        } else {
+            let no_match = (!sets.read().is_empty()).then(|| {
+                label()
+                    .width(Size::fill())
+                    .text_align(TextAlign::Center)
+                    .color(colors.text_secondary)
+                    .text("No set matches")
+            });
+            rect()
                 .width(Size::fill())
                 .height(Size::flex(1.))
-                .text_align(TextAlign::Center)
-                .color(colors.text_secondary)
-                .text("No set matches")
-        });
+                .maybe_child(no_match)
+                .into_element()
+        };
         let capturing = matches!(shown, Pane::Capturing);
         let on_dismiss = move |_: Event<PressEventData>| status.set(None);
         let banner = status.read().clone().map(|status| {
@@ -392,7 +403,10 @@ impl App for QuiverApp {
                         .text("Reading the browser windows…"),
                 )
                 .into_element(),
-            (Pane::Sync(state), _) => SyncPanel::new(state).into_element(),
+            (Pane::Sync(state), _) => {
+                SyncPanel::new(state, EventHandler::new(move |()| pane.set(Pane::Empty)))
+                    .into_element()
+            }
             (Pane::Set(_), Some(set)) => Editor::new(set.clone(), on_save, on_open, on_delete)
                 .key(set.id)
                 .into_element(),
@@ -497,21 +511,46 @@ impl App for QuiverApp {
                     .spacing(GAP)
                     .background(colors.surface_primary)
                     .child(
-                        TooltipContainer::new(Tooltip::new_text(Shortcut::NewSet.hint())).child(
-                            Button::new()
-                                .filled()
-                                .expanded()
-                                .on_press(on_new)
-                                .child("New set"),
-                        ),
-                    )
-                    .child(
-                        Button::new()
-                            .outline()
-                            .expanded()
-                            .enabled(!capturing)
-                            .on_press(on_capture)
-                            .child("Capture window"),
+                        rect()
+                            .width(Size::fill())
+                            .horizontal()
+                            .content(Content::Flex)
+                            .spacing(GAP)
+                            .child(
+                                // At the window's left edge: a tooltip below
+                                // would be centred and cut off.
+                                TooltipContainer::new(Tooltip::new_text(NEW_SET_HINT))
+                                    .position(AttachedPosition::Right)
+                                    .child(
+                                        Button::new()
+                                            .filled()
+                                            .height(Size::px(SIDEBAR_BUTTON_HEIGHT))
+                                            .on_press(on_new)
+                                            .child(
+                                                icons::glyph(Icon::Plus, "New set")
+                                                    .color(colors.text_inverse),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Button::new()
+                                    .outline()
+                                    .width(Size::flex(1.))
+                                    .height(Size::px(SIDEBAR_BUTTON_HEIGHT))
+                                    .enabled(!capturing)
+                                    .on_press(on_capture)
+                                    .child(
+                                        rect()
+                                            .horizontal()
+                                            .cross_align(Alignment::Center)
+                                            .spacing(GAP)
+                                            .child(
+                                                icons::glyph(Icon::Capture, "Capture")
+                                                    .color(colors.primary),
+                                            )
+                                            .child("Capture window"),
+                                    ),
+                            ),
                     )
                     .child(
                         Input::new(filter)
@@ -521,8 +560,7 @@ impl App for QuiverApp {
                             .on_pre_key_down(shortcuts::field_keys)
                             .on_submit(on_search_submit),
                     )
-                    .maybe_child(no_match)
-                    .maybe_child((matches > 0).then_some(set_list))
+                    .child(set_list)
                     .child(SyncIndicator::new(EventHandler::new({
                         let mut on_sync = on_sync.clone();
                         move |()| on_sync(())
@@ -550,6 +588,13 @@ impl App for QuiverApp {
             )
     }
 }
+
+/// The sidebar's plus button says what it does on hover.
+const NEW_SET_HINT: &str = "New set (Ctrl+N)";
+
+/// Height of the New set and Capture window buttons, so the icon-only
+/// one lines up with the one that has text.
+const SIDEBAR_BUTTON_HEIGHT: f32 = 36.;
 
 /// What the empty filter shows, with its shortcut.
 const SEARCH_HINT: &str = "Search sets (Ctrl+F)";
@@ -1284,7 +1329,7 @@ mod tests {
     fn new_set_is_created_and_selected() {
         let (mut runner, backend) = launch();
 
-        click(&mut runner, "New set");
+        click_icon(&mut runner, "New set", 0);
 
         let created: Vec<_> = backend
             .created
@@ -1425,8 +1470,8 @@ mod tests {
     fn the_welcome_starts_a_new_set() {
         let (mut runner, backend) = launch_sets(FakeBackend::default(), vec![]);
 
-        // The first "New set" is the sidebar's; the second is the welcome's.
-        click_nth(&mut runner, "New set", 1);
+        // The sidebar's New set is a plus; the only text is the welcome's.
+        click(&mut runner, "New set");
 
         assert_eq!(backend.created.borrow().len(), 1);
         assert!(!has_text(&runner, "Welcome to Quiver"));
@@ -2425,6 +2470,15 @@ mod tests {
     }
 
     #[test]
+    fn sync_settings_stay_at_the_bottom_with_no_sets() {
+        let (runner, _) = launch_sets(FakeBackend::default(), vec![]);
+
+        let (_, y) = input_or_label(&runner, "Sync settings");
+
+        assert!(y > 700., "Sync settings at y = {y}");
+    }
+
+    #[test]
     fn a_filter_with_no_match_says_so() {
         let (mut runner, _) = launch();
 
@@ -2571,11 +2625,7 @@ mod tests {
         let (mut runner, _) = launch();
         click(&mut runner, "Work");
 
-        for (button, shortcut) in [
-            ("New set", "Ctrl+N"),
-            ("Save", "Ctrl+S"),
-            ("Open", "Ctrl+O"),
-        ] {
+        for (button, shortcut) in [("Save", "Ctrl+S"), ("Open", "Ctrl+O")] {
             let center = input_or_label(&runner, button);
             runner.move_cursor(center);
             runner.poll(Duration::from_millis(50), Duration::from_millis(700));
@@ -2583,17 +2633,76 @@ mod tests {
             assert!(has_text(&runner, shortcut), "{shortcut} on {button}");
             hover_nothing(&mut runner);
         }
+
+        runner.move_cursor(icons(&runner, "New set")[0].0);
+        runner.poll(Duration::from_millis(50), Duration::from_millis(700));
+        assert!(
+            has_text(&runner, NEW_SET_HINT),
+            "the plus says what it does"
+        );
+        let left: Vec<f32> = runner.find_many(|node, element| {
+            let label = Label::try_downcast(element)?;
+            (label.text == NEW_SET_HINT).then(|| node.layout().area.min_x())
+        });
+        assert!(
+            left[0] >= 0.,
+            "the tooltip stays in the window: x {}",
+            left[0]
+        );
     }
 
-    /// Centre of the first label showing `text`.
+    /// Centre of the first label or paragraph (inputs render paragraphs)
+    /// showing `text`.
     fn input_or_label(runner: &TestingRunner, text: &str) -> (f64, f64) {
         let centers = runner.find_many(|node, element| {
-            let label = Label::try_downcast(element)?;
-            (label.text == text).then(|| node.layout().area.center())
+            let shown: String = Label::try_downcast(element)
+                .map(|label| label.text.to_string())
+                .or_else(|| {
+                    Paragraph::try_downcast(element)
+                        .map(|p| p.spans.iter().map(|s| s.text.as_ref()).collect())
+                })?;
+            (shown == text).then(|| node.layout().area.center())
         });
         let center = centers
             .first()
             .unwrap_or_else(|| panic!("no {text:?} in {:?}", texts(runner)));
         (center.x as f64, center.y as f64)
+    }
+
+    #[test]
+    fn sync_settings_can_be_closed() {
+        let (mut runner, _) = launch_sets(FakeBackend::default(), Vec::new());
+        click(&mut runner, "Sync settings");
+        assert!(has_text(&runner, "Sync with my other devices"));
+
+        click(&mut runner, "Close");
+
+        assert!(!has_text(&runner, "Sync with my other devices"));
+        assert!(has_text(&runner, "Welcome to Quiver"), "home again");
+    }
+
+    #[test]
+    fn escape_closes_sync_settings() {
+        let (mut runner, _) = launch_sync(FakeBackend::default());
+
+        press_escape(&mut runner);
+
+        assert!(!has_text(&runner, "Sync with my other devices"));
+    }
+
+    #[test]
+    fn new_set_is_a_plus_beside_capture_window_above_the_search() {
+        let (runner, _) = launch();
+
+        let plus = icons(&runner, "New set");
+        assert_eq!(plus.len(), 1, "one plus in the sidebar");
+        assert!(!has_text(&runner, "New set"), "no text label");
+        let (px, py) = plus[0].0;
+        let (cx, cy) = input_or_label(&runner, "Capture window");
+        let (_, sy) = input_or_label(&runner, SEARCH_HINT);
+        assert!((py - cy).abs() < 1., "same row: {py} vs {cy}");
+        assert!(px < cx, "plus first");
+        assert!(cy < sy, "above the search");
+        assert_eq!(icons(&runner, "Capture").len(), 1, "capture has an icon");
     }
 }
