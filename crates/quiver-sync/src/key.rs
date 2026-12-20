@@ -52,6 +52,15 @@ impl EndpointKey {
             Err(e) => Err(TokenError::Keyring(e.to_string())),
         }
     }
+
+    /// Removes the key, so the device gets a new identity next time.
+    /// Removing a key that is not there is fine.
+    pub fn clear(&self) -> Result<(), TokenError> {
+        match self.entry.delete_credential() {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+            Err(e) => Err(TokenError::Keyring(e.to_string())),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -98,6 +107,18 @@ mod tests {
 
         assert!(matches!(result, Err(TokenError::Keyring(_))), "{result:?}");
         assert_eq!(entry.get_secret().unwrap(), b"short", "left as it was");
+    }
+
+    #[test]
+    fn clearing_the_key_gives_the_device_a_new_one() {
+        let store = mock_store();
+        let first = key(&store).load_or_create().unwrap();
+
+        key(&store).clear().unwrap();
+        key(&store).clear().unwrap();
+
+        let next = key(&store).load_or_create().unwrap();
+        assert_ne!(first.public(), next.public());
     }
 
     #[test]

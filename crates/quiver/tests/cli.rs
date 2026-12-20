@@ -94,7 +94,22 @@ impl Home {
     }
 
     fn quiver_with_stdin(&self, args: &[&str], stdin: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_quiver"))
+        self.run(Path::new(env!("CARGO_BIN_EXE_quiver")), args, stdin)
+    }
+
+    /// Copies `quiver` into `<home>/install`, next to a fake `quiver-app`,
+    /// as the installer lays them out. Returns the copied `quiver`.
+    fn install_binaries(&self) -> PathBuf {
+        let dir = self.path("install");
+        fs::create_dir_all(&dir).unwrap();
+        let quiver = dir.join("quiver");
+        fs::copy(env!("CARGO_BIN_EXE_quiver"), &quiver).unwrap();
+        fs::write(dir.join("quiver-app"), "fake").unwrap();
+        quiver
+    }
+
+    fn run(&self, program: &Path, args: &[&str], stdin: &str) -> Output {
+        let mut child = Command::new(program)
             .args(args)
             .env_clear()
             .env("HOME", self.dir.path())
@@ -664,4 +679,95 @@ async fn pairing_needs_sync_on() {
         assert!(stderr(&out).contains("sync is off"), "{}", stderr(&out));
     }
     assert!(home.store().await.peers().await.unwrap().is_empty());
+}
+
+fn desktop_entry(home: &Home) -> PathBuf {
+    home.path("data/applications/dev.pinya.Quiver.desktop")
+}
+
+fn svg_icon(home: &Home) -> PathBuf {
+    home.path("data/icons/hicolor/scalable/apps/dev.pinya.Quiver.svg")
+}
+
+#[tokio::test]
+async fn desktop_install_points_the_launcher_at_the_app_next_to_quiver() {
+    let home = Home::new().await;
+    let quiver = home.install_binaries();
+
+    let out = home.run(&quiver, &["desktop", "install"], "");
+
+    assert!(out.status.success(), "{out:?}");
+    let entry = fs::read_to_string(desktop_entry(&home)).unwrap();
+    let exec = format!("Exec=\"{}\"", home.path("install/quiver-app").display());
+    assert!(
+        entry.lines().any(|l| l == exec),
+        "{exec} missing from:\n{entry}"
+    );
+    assert!(svg_icon(&home).exists());
+}
+
+#[tokio::test]
+async fn desktop_install_needs_the_app_next_to_quiver() {
+    let home = Home::new().await;
+    let quiver = home.install_binaries();
+    fs::remove_file(home.path("install/quiver-app")).unwrap();
+
+    let out = home.run(&quiver, &["desktop", "install"], "");
+
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("quiver-app"),
+        "{out:?}"
+    );
+    assert!(!desktop_entry(&home).exists());
+}
+
+#[tokio::test]
+async fn desktop_remove_takes_the_app_out_of_the_launcher() {
+    let home = Home::new().await;
+    let quiver = home.install_binaries();
+    home.run(&quiver, &["desktop", "install"], "");
+
+    let out = home.run(&quiver, &["desktop", "remove"], "");
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(!desktop_entry(&home).exists());
+    assert!(!svg_icon(&home).exists());
+    assert!(home.path("install/quiver-app").exists(), "the app stays");
+}
+
+#[tokio::test]
+async fn uninstall_removes_the_programs_and_launcher_entry_but_keeps_the_sets() {
+    let home = Home::new().await;
+    let quiver = home.install_binaries();
+    home.run(&quiver, &["desktop", "install"], "");
+
+    let out = home.run(&quiver, &["uninstall"], "");
+
+    assert!(out.status.success(), "{out:?}");
+    assert!(!home.path("install/quiver").exists());
+    assert!(!home.path("install/quiver-app").exists());
+    assert!(!desktop_entry(&home).exists());
+    assert!(!svg_icon(&home).exists());
+    assert_eq!(home.sets().await.len(), 1, "the sets are kept");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let sets = home.path("data/quiver").display().to_string();
+    assert!(stdout.contains(&sets), "says where the sets are: {stdout}");
+}
+
+#[tokio::test]
+async fn uninstall_purge_also_removes_the_sets() {
+    let home = Home::new().await;
+    let quiver = home.install_binaries();
+
+    let out = home.run(&quiver, &["uninstall", "--purge"], "");
+
+    // No keyring is reachable in tests: that is a warning, not a failure.
+    assert!(out.status.success(), "{out:?}");
+    assert!(!home.path("install/quiver").exists());
+    assert!(!home.path("data/quiver").exists());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("keyring"),
+        "{out:?}"
+    );
 }

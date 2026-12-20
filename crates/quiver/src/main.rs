@@ -1,12 +1,13 @@
 //! `quiver` command line: list, open, add and capture tab sets.
 
 use std::io::{BufRead, IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use quiver_app::desktop;
 use quiver_core::{BrowserKind, LaunchTarget, NewTabSet, Peer, Store, TabEntry, TabSet};
 use quiver_launch::Environment;
 use quiver_sync::{
@@ -72,6 +73,26 @@ enum Commands {
     /// Devices to sync with, by hand.
     #[command(hide = true, subcommand)]
     Peer(PeerCommands),
+    /// Add Quiver to the app launcher, or take it out. The app adds itself
+    /// when it starts.
+    #[command(subcommand)]
+    Desktop(DesktopCommands),
+    /// Remove `quiver`, `quiver-app` and the launcher entry. The saved sets
+    /// stay unless `--purge` is given.
+    Uninstall {
+        /// Also delete the saved sets and sync settings, and the relay token
+        /// and device key in the keyring.
+        #[arg(long)]
+        purge: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DesktopCommands {
+    /// Add the launcher entry and icons for the `quiver-app` next to `quiver`.
+    Install,
+    /// Remove the launcher entry and icons.
+    Remove,
 }
 
 #[derive(Subcommand)]
@@ -127,6 +148,12 @@ fn main() -> ExitCode {
 type Result<T> = std::result::Result<T, String>;
 
 fn run(command: Commands) -> Result<()> {
+    // These never touch the store.
+    let command = match command {
+        Commands::Desktop(command) => return desktop(command),
+        Commands::Uninstall { purge } => return uninstall(purge),
+        command => command,
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -151,6 +178,7 @@ fn run(command: Commands) -> Result<()> {
             }
             Commands::Pair { ticket } => pair(&store, ticket.as_deref()).await,
             Commands::Peer(command) => peer(&store, command).await,
+            Commands::Desktop(_) | Commands::Uninstall { .. } => unreachable!("handled above"),
         }
     })
 }
@@ -527,6 +555,11 @@ async fn open_store() -> Result<Store> {
 
 /// `$XDG_DATA_HOME/quiver/quiver.db`.
 fn database_path() -> PathBuf {
+    data_home().join("quiver/quiver.db")
+}
+
+/// `$XDG_DATA_HOME`, or `~/.local/share`.
+fn data_home() -> PathBuf {
     let var = |key| {
         std::env::var_os(key)
             .filter(|v| !v.is_empty())
@@ -535,5 +568,77 @@ fn database_path() -> PathBuf {
     var("XDG_DATA_HOME")
         .or_else(|| var("HOME").map(|home| home.join(".local/share")))
         .unwrap_or_else(|| PathBuf::from(".local/share"))
-        .join("quiver/quiver.db")
+}
+
+/// The folder `quiver` runs from, where the installer put both programs.
+fn install_dir() -> Result<PathBuf> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find quiver itself: {e}"))?;
+    exe.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("{} has no folder", exe.display()))
+}
+
+fn desktop(command: DesktopCommands) -> Result<()> {
+    let data = data_home();
+    match command {
+        DesktopCommands::Install => {
+            let app = install_dir()?.join("quiver-app");
+            if !app.is_file() {
+                return Err(format!(
+                    "{} is missing: the launcher entry needs it",
+                    app.display()
+                ));
+            }
+            desktop::install(&data, &app).map_err(|e| e.to_string())?;
+            println!("Quiver is in the app launcher.");
+        }
+        DesktopCommands::Remove => {
+            desktop::uninstall(&data).map_err(|e| e.to_string())?;
+            println!("Quiver is out of the app launcher.");
+        }
+    }
+    Ok(())
+}
+
+fn uninstall(purge: bool) -> Result<()> {
+    let data = data_home();
+    let mut removed = desktop::uninstall(&data).map_err(|e| e.to_string())?;
+    // `quiver` last: Linux lets a running program delete itself.
+    let dir = install_dir()?;
+    for name in ["quiver-app", "quiver"] {
+        let path = dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed.push(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    let sets = data.join("quiver");
+    if purge {
+        match std::fs::remove_dir_all(&sets) {
+            Ok(()) => removed.push(sets.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", sets.display())),
+        }
+        if let Err(e) = clear_keyring() {
+            eprintln!(
+                "quiver: could not clear the keyring, so the relay token and device key may remain: {e}"
+            );
+        }
+    }
+    for path in removed {
+        println!("Removed {}", path.display());
+    }
+    if !purge && sets.exists() {
+        println!(
+            "Your sets are kept in {}. Delete that folder to remove them.",
+            sets.display()
+        );
+    }
+    Ok(())
+}
+
+fn clear_keyring() -> std::result::Result<(), quiver_sync::TokenError> {
+    KeyringTokens::open()?.clear()?;
+    EndpointKey::open()?.clear()
 }
