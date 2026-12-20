@@ -1,3 +1,6 @@
+//! The Quiver desktop app. The `quiver-app` binary in the `quiver` package
+//! calls [`run`].
+
 mod app;
 mod backend;
 mod devices;
@@ -17,8 +20,8 @@ use quiver_sync::SyncHost;
 use crate::app::QuiverApp;
 use crate::backend::StoreBackend;
 
-#[hotpath::main]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// Opens the store and runs the app window until it closes.
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Multi-threaded so the backend's `Handle::block_on` calls can make
     // progress from the UI thread.
     let runtime = tokio::runtime::Builder::new_multi_thread()

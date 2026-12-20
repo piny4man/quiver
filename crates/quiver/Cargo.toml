@@ -1,0 +1,39 @@
+[package]
+name = "quiver"
+version.workspace = true
+edition.workspace = true
+description = "Save sets of browser tabs and open each set in one browser window"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "quiver"
+path = "src/main.rs"
+
+# The desktop app. Its code lives in the quiver-app library.
+[[bin]]
+name = "quiver-app"
+path = "src/bin/quiver-app.rs"
+
+[dependencies]
+clap.workspace = true
+hotpath.workspace = true
+quiver-app.workspace = true
+quiver-core.workspace = true
+quiver-launch.workspace = true
+quiver-sync.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[features]
+# Profile the desktop app with hotpath:
+# `cargo run --release -p quiver --bin quiver-app --features hotpath`.
+# The report prints when the window closes.
+hotpath = ["hotpath/hotpath", "quiver-app/hotpath"]
+
+[dev-dependencies]
+iroh.workspace = true
+lz4_flex.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

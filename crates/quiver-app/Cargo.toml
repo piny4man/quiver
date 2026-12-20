@@ -2,7 +2,7 @@
 name = "quiver-app"
 version.workspace = true
 edition.workspace = true
-description = "Desktop app for Quiver: save sets of browser tabs and open each set in one window"
+description = "The Quiver desktop app: Freya UI over the Quiver store, launcher and sync"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -19,8 +19,7 @@ url.workspace = true
 uuid.workspace = true
 
 [features]
-# Profile with hotpath: `cargo run --release -p quiver-app --features hotpath`.
-# The report prints when the window closes.
+# Turned on by the `quiver` package's `hotpath` feature.
 hotpath = ["hotpath/hotpath", "freya/hotpath"]
 
 [dev-dependencies]

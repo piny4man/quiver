@@ -5190,6 +5190,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "quiver"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "hotpath",
+ "iroh",
+ "lz4_flex",
+ "quiver-app",
+ "quiver-core",
+ "quiver-launch",
+ "quiver-sync",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "quiver-app"
 version = "0.1.0"
 dependencies = [
@@ -5203,22 +5221,6 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "quiver-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "iroh",
- "lz4_flex",
- "quiver-core",
- "quiver-launch",
- "quiver-sync",
- "serde_json",
- "tempfile",
- "tokio",
- "url",
 ]
 
 [[package]]
