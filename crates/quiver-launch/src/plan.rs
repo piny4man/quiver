@@ -19,8 +19,33 @@ pub struct Plan {
     pub steps: Vec<Step>,
 }
 
+/// What a Zen plan needs to know about the Zen it opens the set in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZenState {
+    /// A Zen window is already open.
+    pub window_open: bool,
+    /// Zen puts new tabs first (`zen.view.show-newtab-button-top`, on by
+    /// default) rather than last.
+    pub new_tabs_first: bool,
+}
+
+impl Default for ZenState {
+    fn default() -> Self {
+        Self {
+            window_open: false,
+            new_tabs_first: true,
+        }
+    }
+}
+
 /// Builds the steps that open `urls`, in order, in one new window.
-pub fn plan(browser: &DetectedBrowser, profile: Option<&str>, urls: &[Url]) -> Result<Plan> {
+/// `zen` is only read for Zen.
+pub fn plan(
+    browser: &DetectedBrowser,
+    profile: Option<&str>,
+    urls: &[Url],
+    zen: ZenState,
+) -> Result<Plan> {
     if urls.is_empty() {
         return Err(Error::EmptySet);
     }
@@ -68,23 +93,40 @@ pub fn plan(browser: &DetectedBrowser, profile: Option<&str>, urls: &[Url]) -> R
             }
             steps
         }
-        // Zen ignores extra URLs after `--new-window` and puts each new tab
-        // first, so: open the last URL in a new window, wait, then add the
-        // others last-to-first (docs/spikes/browser-cli.md). Zen can send a
-        // `--new-tab` URL to Little Zen, a pop-up window, but not a `--data`
-        // one, so each other tab opens as a page that loads its URL.
+        // Zen ignores extra URLs after `--new-window` and, by default, puts
+        // each new tab first, so: open the last URL in a new window, wait,
+        // then add the others last-to-first. With new tabs last, it goes
+        // first-to-last like Firefox (docs/spikes/browser-cli.md). Zen's window
+        // sync copies the open windows' tabs into a new window, but leaves
+        // a `--blank-window` one alone. Zen does not save a `--blank-window`
+        // window that starts Zen, so that flag waits for an open window.
+        // Zen can send a `--new-tab` URL to Little Zen, a pop-up window, but
+        // not a `--data` one, so each other tab opens as a page that loads
+        // its URL.
         BrowserKind::Zen => {
-            let (last, rest) = urls.split_last().expect("urls is not empty");
+            let (first, rest): (&String, Vec<&String>) = if zen.new_tabs_first {
+                let (last, rest) = urls.split_last().expect("urls is not empty");
+                (last, rest.iter().rev().collect())
+            } else {
+                let (first, rest) = urls.split_first().expect("urls is not empty");
+                (first, rest.iter().collect())
+            };
             let mut new_window = mozilla_profile.clone();
-            new_window.push("--new-window".into());
-            let mut steps = vec![with(&new_window, std::slice::from_ref(last))];
+            new_window.push(
+                if zen.window_open {
+                    "--blank-window"
+                } else {
+                    "--new-window"
+                }
+                .into(),
+            );
+            let mut steps = vec![with(&new_window, std::slice::from_ref(first))];
             if !rest.is_empty() {
                 steps.push(Step::WaitForNewWindow);
                 let mut data = mozilla_profile;
                 data.push("--data".into());
                 steps.extend(
-                    rest.iter()
-                        .rev()
+                    rest.into_iter()
                         .map(|url| with(&data, &[redirect_page(url)])),
                 );
             }
@@ -99,13 +141,22 @@ pub fn plan(browser: &DetectedBrowser, profile: Option<&str>, urls: &[Url]) -> R
 }
 
 /// A `data:` page that replaces itself with `url`, so the page leaves no
-/// entry in the tab's history.
+/// entry in the tab's history. If its script does not run, a refresh a
+/// second later sends the tab on, and failing that, a link does.
 fn redirect_page(url: &str) -> String {
     // Escaping `<` keeps a `</script>` in the URL from ending the script.
     let target = serde_json::to_string(url)
         .expect("a string always serializes")
         .replace('<', "\\u003c");
-    let html = format!("<!doctype html><script>location.replace({target})</script>");
+    let attr = url
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let html = format!(
+        "<!doctype html><meta http-equiv=\"refresh\" content=\"1;url={attr}\">\
+         <script>location.replace({target})</script><a href=\"{attr}\">{attr}</a>"
+    );
     let mut page = String::from("data:text/html;charset=utf-8,");
     for byte in html.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
@@ -144,21 +195,44 @@ mod tests {
 
     #[test]
     fn a_redirect_page_replaces_itself_with_the_url() {
-        let page = redirect_page("https://a.example/it's?q=1#top");
+        let page = decode(&redirect_page("https://a.example/it's?q=1#top"));
 
-        assert_eq!(
-            decode(&page),
-            r#"<!doctype html><script>location.replace("https://a.example/it's?q=1#top")</script>"#
+        assert!(
+            page.contains(r#"<script>location.replace("https://a.example/it's?q=1#top")</script>"#),
+            "{page}"
+        );
+    }
+
+    /// The tab still gets to its URL when the script does not run: by a
+    /// refresh a second later, or by a link to click.
+    #[test]
+    fn a_redirect_page_falls_back_to_a_refresh_and_a_link() {
+        let page = decode(&redirect_page("https://a.example/?a=1&b=\"2\""));
+
+        assert!(
+            page.contains(
+                r#"<meta http-equiv="refresh" content="1;url=https://a.example/?a=1&amp;b=&quot;2&quot;">"#
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains(
+                r#"<a href="https://a.example/?a=1&amp;b=&quot;2&quot;">https://a.example/?a=1&amp;b=&quot;2&quot;</a>"#
+            ),
+            "{page}"
         );
     }
 
     #[test]
     fn a_script_tag_in_the_url_cannot_end_the_redirect_script() {
-        let page = redirect_page("https://a.example/#</script><b>");
+        let page = decode(&redirect_page("https://a.example/#</script><b>"));
 
-        assert_eq!(
-            decode(&page),
-            r#"<!doctype html><script>location.replace("https://a.example/#\u003c/script>\u003cb>")</script>"#
+        assert!(
+            page.contains(
+                r#"<script>location.replace("https://a.example/#\u003c/script>\u003cb>")</script>"#
+            ),
+            "{page}"
         );
+        assert!(!page.contains("<b>"), "{page}");
     }
 }

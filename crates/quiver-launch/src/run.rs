@@ -4,6 +4,8 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use quiver_core::BrowserKind;
+
 use crate::env::{Environment, WindowWait};
 use crate::plan::{Plan, Step};
 use crate::{Error, Result};
@@ -127,6 +129,22 @@ fn wait_for_new_window(env: &Environment, before: Option<&[String]>) -> Option<O
             None
         }
     }
+}
+
+/// Whether Hyprland shows a window of `kind`. Without Hyprland waits it
+/// cannot tell, and says no.
+pub(crate) fn has_window(env: &Environment, kind: &BrowserKind) -> bool {
+    let Some(json) = hyprctl(env, "clients") else {
+        return false;
+    };
+    json.as_array().into_iter().flatten().any(|client| {
+        let class = client["class"].as_str().unwrap_or_default();
+        match kind {
+            // Flatpak Zen reports its app id; older releases `zen-beta` etc.
+            BrowserKind::Zen => class.starts_with("zen") || class == "app.zen_browser.zen",
+            _ => false,
+        }
+    })
 }
 
 /// Addresses of all windows from `hyprctl clients`, when Hyprland waits are on.

@@ -23,7 +23,7 @@ mod snss;
 
 pub use capture::{CAPTURE_BROWSERS, Window, capture};
 pub use env::{Environment, WindowWait};
-pub use plan::{Plan, Step, plan};
+pub use plan::{Plan, Step, ZenState, plan};
 pub use resolve::{DetectedBrowser, resolve};
 
 use std::path::PathBuf;
@@ -77,7 +77,15 @@ pub fn launch(env: &Environment, set: &TabSet) -> Result<DetectedBrowser> {
         None => None,
     };
     let urls: Vec<_> = set.tabs.iter().map(|tab| tab.url.clone()).collect();
-    let plan = plan(&browser, profile.as_deref(), &urls)?;
+    let zen = if browser.kind == BrowserKind::Zen {
+        ZenState {
+            window_open: run::has_window(env, &browser.kind),
+            new_tabs_first: profile::zen_new_tabs_first(env, &browser, profile.as_deref()),
+        }
+    } else {
+        ZenState::default()
+    };
+    let plan = plan(&browser, profile.as_deref(), &urls, zen)?;
     run::execute(env, &plan)?;
     Ok(browser)
 }
