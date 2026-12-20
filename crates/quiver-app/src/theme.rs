@@ -1,38 +1,63 @@
-//! Quiver's look: always dark, with its own accent.
+//! Quiver's look: always dark, in the logo's colours (docs/brand.md).
 
 use freya::prelude::*;
 
-/// Quiver blue, used for filled buttons, outline text and focus.
-pub const ACCENT: Color = Color::from_rgb(91, 141, 239);
+/// The logo's colours, as in docs/brand.md.
+pub mod brand {
+    use freya::prelude::Color;
+
+    /// The icon's tile.
+    pub const TILE: Color = Color::from_rgb(0x18, 0x18, 0x1b);
+    /// The quiver's opening.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only in the icon; the theme doesn't use it")
+    )]
+    pub const OPENING: Color = Color::from_rgb(0xed, 0xe6, 0xd6);
+    pub const RED: Color = Color::from_rgb(0xff, 0x3d, 0x2e);
+    pub const YELLOW: Color = Color::from_rgb(0xff, 0xc4, 0x00);
+    pub const CYAN: Color = Color::from_rgb(0x00, 0xd2, 0xff);
+}
+
+/// The accent: the logo's cyan, for filled buttons, outline text and focus.
+pub const ACCENT: Color = brand::CYAN;
 
 /// The theme the app always uses, whatever the OS prefers. Built on Freya's
 /// dark theme, so component themes keep resolving through the colour roles.
+/// Neutrals are built on the logo's tile; states use the logo's arrows.
 pub fn quiver_theme() -> Theme {
     let mut theme = dark_theme();
     theme.name = "quiver";
     let colors = &mut theme.colors;
     // `dark_theme` swaps in the OS accent; Quiver keeps its own.
     colors.primary = ACCENT;
-    colors.secondary = Color::from_rgb(170, 196, 247);
-    colors.tertiary = Color::from_rgb(70, 112, 196);
-    colors.background = Color::from_rgb(17, 18, 20);
+    // A toggled switch's track and a filled button's focus ring.
+    colors.secondary = Color::from_rgb(0, 112, 138);
+    // Filled-button hover.
+    colors.tertiary = Color::from_rgb(102, 224, 255);
+    colors.error = brand::RED;
+    colors.warning = brand::YELLOW;
+    colors.info = ACCENT;
+    // A step below the tile, so the sidebar and the logo stand on it.
+    colors.background = Color::from_rgb(16, 16, 18);
     // Sidebar.
-    colors.surface_primary = Color::from_rgb(26, 27, 30);
+    colors.surface_primary = brand::TILE;
     // Button hover.
-    colors.surface_secondary = Color::from_rgb(50, 52, 58);
+    colors.surface_secondary = Color::from_rgb(48, 48, 54);
     // Buttons and inputs; flat-button hover.
-    colors.surface_tertiary = Color::from_rgb(36, 37, 42);
-    colors.border = Color::from_rgb(48, 50, 56);
+    colors.surface_tertiary = Color::from_rgb(34, 34, 38);
+    colors.border = Color::from_rgb(46, 46, 52);
     colors.border_focus = ACCENT;
-    colors.border_disabled = Color::from_rgb(38, 39, 44);
+    colors.border_disabled = Color::from_rgb(36, 36, 40);
     colors.text_primary = Color::from_rgb(236, 236, 238);
     colors.text_secondary = Color::from_rgb(154, 155, 161);
     colors.text_placeholder = Color::from_rgb(110, 111, 117);
-    colors.text_inverse = Color::WHITE;
+    // Text on the cyan: white is too faint there.
+    colors.text_inverse = brand::TILE;
     colors.text_highlight = ACCENT;
-    colors.focus = Color::from_rgb(52, 60, 80);
-    colors.active = Color::from_rgb(44, 46, 52);
-    colors.disabled = Color::from_rgb(34, 35, 39);
+    colors.focus = Color::from_rgb(18, 52, 62);
+    colors.active = Color::from_rgb(40, 40, 45);
+    colors.disabled = Color::from_rgb(30, 30, 34);
     theme
 }
 
@@ -95,6 +120,44 @@ mod tests {
         let colors = colors();
 
         assert_eq!(colors.primary, ACCENT);
-        assert!(contrast(colors.text_inverse, colors.primary) >= 3.);
+    }
+
+    #[test]
+    fn the_accent_is_the_logo_cyan_with_dark_text_on_it() {
+        let colors = colors();
+
+        assert_eq!(colors.primary, brand::CYAN);
+        assert_eq!(colors.border_focus, brand::CYAN);
+        assert_eq!(colors.text_highlight, brand::CYAN);
+        // Filled buttons, and their hover.
+        assert!(contrast(colors.text_inverse, colors.primary) >= 7.);
+        assert!(contrast(colors.text_inverse, colors.tertiary) >= 7.);
+        // Outline buttons and links: cyan text on the window.
+        assert!(contrast(colors.primary, colors.background) >= 7.);
+        // A toggled switch's track and a filled button's focus ring: seen on
+        // the window, and around the cyan.
+        assert!(contrast(colors.secondary, colors.background) >= 3.);
+        assert!(contrast(colors.primary, colors.secondary) >= 3.);
+    }
+
+    #[test]
+    fn the_surfaces_are_built_on_the_logo_tile() {
+        let colors = colors();
+
+        assert_eq!(colors.surface_primary, brand::TILE);
+        assert!(luminance(colors.background) < luminance(brand::TILE));
+        assert!(luminance(colors.surface_tertiary) > luminance(brand::TILE));
+    }
+
+    #[test]
+    fn errors_and_warnings_use_the_logo_red_and_yellow() {
+        let colors = colors();
+
+        assert_eq!(colors.error, brand::RED);
+        assert_eq!(colors.warning, brand::YELLOW);
+        for surface in [colors.background, colors.surface_primary] {
+            assert!(contrast(colors.error, surface) >= 4.5);
+            assert!(contrast(colors.warning, surface) >= 4.5);
+        }
     }
 }
