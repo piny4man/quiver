@@ -1,0 +1,35 @@
+[workspace]
+members = ["cargo:."]
+
+# Config for 'dist'
+[dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# The installers to generate for each app
+installers = ["shell"]
+# Target platforms to build apps for (Rust target-triple syntax)
+targets = ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+# Path that installers should place binaries in
+# ~/.local/bin is on PATH in most Linux desktops; no Rust toolchain needed.
+install-path = "~/.local/bin"
+# Whether to install an updater program. Updating means running the
+# installer again.
+install-updater = false
+
+# Build natively on each architecture. Ubuntu 22.04 keeps the glibc floor at
+# 2.35, so the binaries run on older distros too.
+[dist.github-custom-runners]
+x86_64-unknown-linux-gnu = "ubuntu-22.04"
+aarch64-unknown-linux-gnu = "ubuntu-22.04-arm"
+
+# Freya links fontconfig, freetype, GL, EGL, GLESv2 and wayland-egl, as in ci.yml.
+[dist.dependencies.apt]
+pkg-config = "*"
+libfontconfig1-dev = "*"
+libfreetype-dev = "*"
+libgl-dev = "*"
+libegl-dev = "*"
+libgles-dev = "*"
+libwayland-dev = "*"

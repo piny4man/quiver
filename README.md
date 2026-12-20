@@ -6,9 +6,23 @@ It supports Brave, Zen and Firefox on Linux, either installed normally or as a F
 
 ## Install
 
+On Linux (x86_64 or aarch64), run:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/piny4man/quiver/releases/latest/download/quiver-installer.sh | sh
+```
+
+This puts `quiver` (the command line) and `quiver-app` (the desktop app) in `~/.local/bin`. To update, run the same command again.
+
+To build from source instead:
+
 ```sh
 cargo install --path crates/quiver
 ```
+
+### Releasing
+
+Push a version tag, for example `git tag v1.0.0 && git push origin v1.0.0`. The `Release` workflow builds both architectures with [dist](https://opensource.axo.dev/cargo-dist/) and publishes a GitHub Release with the tarballs, checksums and the installer. After changing `dist-workspace.toml`, run `dist generate` to refresh `.github/workflows/release.yml`.
 
 ## Usage
 
