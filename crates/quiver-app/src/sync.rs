@@ -89,6 +89,7 @@ impl Component for SyncPanel {
         let mut token = use_state(String::new);
         let mut step = use_state(|| TokenStep::of(&self.state.token));
         let mut feedback = use_state(|| None::<Feedback>);
+        let mut confirming_removal = use_state(|| false);
         // Devices pair through the running sync, so they wait for "on" to be saved.
         let mut saved_on = use_state(|| self.state.settings.enabled);
 
@@ -133,10 +134,13 @@ impl Component for SyncPanel {
             token.set(String::new());
             step.set(TokenStep::Saved);
         };
-        let on_remove_token = {
+        let on_remove_token = move |_: Event<PressEventData>| confirming_removal.set(true);
+        let on_keep_saved_token = move |_: Event<PressEventData>| confirming_removal.set(false);
+        let on_confirm_remove = {
             let backend = backend.clone();
             move |_: Event<PressEventData>| match backend.forget_token() {
                 Ok(()) => {
+                    confirming_removal.set(false);
                     step.set(TokenStep::Ask);
                     feedback.set(Some(Feedback::Info(
                         "Removed the token from the keyring".into(),
@@ -217,6 +221,30 @@ impl Component for SyncPanel {
                                     .child("Keep current token"),
                             )
                         }),
+                )
+                .into_element(),
+            TokenStep::Saved if *confirming_removal.read() => rect()
+                .horizontal()
+                .cross_align(Alignment::Center)
+                .spacing(8.)
+                .child(
+                    label()
+                        .color(colors.error)
+                        .text("Remove the token? Sync stops until you enter it again."),
+                )
+                .child(
+                    Button::new()
+                        .compact()
+                        .filled()
+                        .on_press(on_confirm_remove)
+                        .child("Confirm remove"),
+                )
+                .child(
+                    Button::new()
+                        .compact()
+                        .outline()
+                        .on_press(on_keep_saved_token)
+                        .child("Keep"),
                 )
                 .into_element(),
             TokenStep::Saved => rect()
