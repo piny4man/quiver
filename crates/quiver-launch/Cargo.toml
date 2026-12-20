@@ -2,6 +2,10 @@
 name = "quiver-launch"
 version.workspace = true
 edition.workspace = true
+description = "Opens a Quiver tab set in a browser on Linux"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 lz4_flex.workspace = true

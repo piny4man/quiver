@@ -2,6 +2,10 @@
 name = "quiver-cli"
 version.workspace = true
 edition.workspace = true
+description = "Command line for Quiver: list, open, add and capture sets of browser tabs"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [[bin]]
 name = "quiver"
