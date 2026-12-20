@@ -77,6 +77,9 @@ enum Commands {
     /// when it starts.
     #[command(subcommand)]
     Desktop(DesktopCommands),
+    /// Update Quiver to the latest release and refresh the launcher entry.
+    /// Runs the install script, so it needs curl or wget.
+    Update,
     /// Remove `quiver`, `quiver-app` and the launcher entry. The saved sets
     /// stay unless `--purge` is given.
     Uninstall {
@@ -152,6 +155,7 @@ fn run(command: Commands) -> Result<()> {
     let command = match command {
         Commands::Desktop(command) => return desktop(command),
         Commands::Uninstall { purge } => return uninstall(purge),
+        Commands::Update => return update(),
         command => command,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -178,7 +182,9 @@ fn run(command: Commands) -> Result<()> {
             }
             Commands::Pair { ticket } => pair(&store, ticket.as_deref()).await,
             Commands::Peer(command) => peer(&store, command).await,
-            Commands::Desktop(_) | Commands::Uninstall { .. } => unreachable!("handled above"),
+            Commands::Desktop(_) | Commands::Uninstall { .. } | Commands::Update => {
+                unreachable!("handled above")
+            }
         }
     })
 }
@@ -605,6 +611,38 @@ fn desktop(command: DesktopCommands) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const INSTALL_SCRIPT_URL: &str =
+    "https://raw.githubusercontent.com/piny4man/quiver/main/install.sh";
+
+/// Runs `install.sh` for the folder this `quiver` is in. The script prints
+/// what it does and exits non-zero when it fails.
+fn update() -> Result<()> {
+    let url = std::env::var("QUIVER_INSTALL_SCRIPT_URL")
+        .unwrap_or_else(|_| INSTALL_SCRIPT_URL.to_owned());
+    // Download the whole script before running it, so a broken download
+    // never runs half a script.
+    let script = r#"set -eu
+if command -v curl >/dev/null 2>&1; then
+    script=$(curl -fsSL "$1")
+elif command -v wget >/dev/null 2>&1; then
+    script=$(wget -qO- "$1")
+else
+    echo "quiver update: needs curl or wget" >&2
+    exit 1
+fi
+printf '%s\n' "$script" | sh"#;
+    let status = std::process::Command::new("sh")
+        .args(["-c", script, "sh", &url])
+        .env("QUIVER_INSTALL_DIR", install_dir()?)
+        .status()
+        .map_err(|e| format!("cannot run sh: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("the update failed".into())
+    }
 }
 
 fn uninstall(purge: bool) -> Result<()> {

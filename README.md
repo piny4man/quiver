@@ -13,12 +13,12 @@ Quiver saves sets of browser tabs and opens each set in one new window of your b
 On Linux (x86_64 or aarch64), run:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/piny4man/quiver/releases/latest/download/quiver-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://raw.githubusercontent.com/piny4man/quiver/main/install.sh | sh
 ```
 
-This puts `quiver` (the command line) and `quiver-app` (the desktop app) in `~/.local/bin`. To update, run the same command again.
+This puts `quiver` (the command line) and `quiver-app` (the desktop app) in `~/.local/bin`, and adds Quiver to your app launcher.
 
-The first time `quiver-app` runs, it adds Quiver to your app launcher.
+To update, run `quiver update`, or the same command again. If you already have the latest version, it only refreshes the launcher entry.
 
 To uninstall, run `quiver uninstall`. It removes both programs and the launcher entry, and keeps your sets. To delete your sets, sync settings and keyring entries too, run `quiver uninstall --purge`.
 
@@ -102,7 +102,11 @@ Pairs this device with another one, for sync. Without a ticket, it prints one an
 
 ### `quiver desktop install` and `quiver desktop remove`
 
-Adds Quiver to the app launcher, or takes it out. The app adds itself when it starts, so you rarely need `install`.
+Adds Quiver to the app launcher, or takes it out. The installer and the app both add it, so you rarely need `install`.
+
+### `quiver update`
+
+Updates Quiver to the latest release and refreshes the launcher entry. It runs the install script, so it needs `curl` or `wget`.
 
 ### `quiver uninstall`
 

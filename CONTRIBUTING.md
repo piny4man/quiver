@@ -66,3 +66,5 @@ The `Release` workflow builds x86_64 and aarch64 with [dist](https://opensource.
 To preview the release notes before you tag, run `dist manifest --tag v1.1.0`.
 
 After changing `dist-workspace.toml`, run `dist generate` to refresh `.github/workflows/release.yml`.
+
+The install command in the README runs `install.sh` from `main`. It downloads the latest release's `quiver-installer.sh`, which only copies the binaries, and then runs `quiver desktop install` to add the launcher entry. A change to `install.sh` reaches users when it merges, not when you tag. `crates/quiver/tests/install.rs` runs it against a fake release.

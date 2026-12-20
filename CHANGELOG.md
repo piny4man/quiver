@@ -6,6 +6,16 @@ The release workflow uses the section for the tagged version as the GitHub Relea
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-20
+
+### Added
+
+- `quiver update` updates Quiver to the latest release.
+
+### Fixed
+
+- The install command now adds Quiver to the app launcher. Before, Quiver appeared in launchers only after `quiver-app` had run once. The README now installs with `install.sh`, which runs the release installer and then `quiver desktop install`. Run it again to update; it says which version it updates from and to.
+
 ## [1.0.0] - 2026-12-20
 
 First stable release.
@@ -49,6 +59,7 @@ First release.
 - Optional sync between your devices over your own relay, with one-time pairing tickets. The relay token is kept in the system keyring.
 - Linux builds for x86_64 and aarch64, with a one-line installer.
 
-[Unreleased]: https://github.com/piny4man/quiver/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/piny4man/quiver/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/piny4man/quiver/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/piny4man/quiver/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/piny4man/quiver/releases/tag/v0.1.0
