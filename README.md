@@ -7,7 +7,7 @@ It supports Brave, Zen and Firefox on Linux, either installed normally or as a F
 ## Install
 
 ```sh
-cargo install --path crates/quiver-cli
+cargo install --path crates/quiver
 ```
 
 ## Usage
@@ -25,9 +25,9 @@ quiver capture Research --browser zen --window 2
 - `quiver add` creates the set, or appends to it if it already exists.
 - With no URLs on the command line, `quiver add` reads them from stdin. URLs can be separated by spaces or newlines, and `#` starts a comment.
 - `quiver capture` reads the browser's own session file and never writes to it. Firefox, Zen and Brave are supported. Brave's `--profile` takes the profile's display name or its directory name, such as `Default`. Brave saves page titles late, so some tabs may be saved without a title. When several windows are open it lists them: pick one with `--window <number>`. Only web and file pages are saved.
-- In the desktop app (`cargo run -p quiver-app`), **Capture window** does the same with the default browser. With several windows open it lists them so you can pick one. The set is named after the window, with a number added when that name is taken.
+- In the desktop app (`cargo run -p quiver --bin quiver-app`), **Capture window** does the same with the default browser. With several windows open it lists them so you can pick one. The set is named after the window, with a number added when that name is taken.
 - **Delete** in the app's editor removes a set after you confirm it.
-- For a fast app, run it with `cargo run --release -p quiver-app`. To see where render time goes, add `--features hotpath`. The report prints when the window closes.
+- For a fast app, run it with `cargo run --release -p quiver --bin quiver-app`. To see where render time goes, add `--features hotpath`. The report prints when the window closes.
 - Set names are not case-sensitive.
 - Sets are stored in `$XDG_DATA_HOME/quiver/quiver.db`.
 

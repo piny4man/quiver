@@ -1,5 +1,5 @@
 [alias]
 # Time the GUI with a 500-tab set: open, type, scroll, remove, switch.
-bench-gui = "test --release -p quiver-app --bin quiver-app -- --ignored --nocapture bench_"
+bench-gui = "test --release -p quiver-app --lib -- --ignored --nocapture bench_"
 # Same bench, plus the hotpath report of where render time goes.
-profile-gui = "test --release -p quiver-app --bin quiver-app --features hotpath -- --ignored --nocapture bench_"
+profile-gui = "test --release -p quiver-app --lib --features hotpath -- --ignored --nocapture bench_"
