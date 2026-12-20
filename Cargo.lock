@@ -5218,6 +5218,7 @@ dependencies = [
  "quiver-core",
  "quiver-launch",
  "quiver-sync",
+ "tempfile",
  "tokio",
  "url",
  "uuid",

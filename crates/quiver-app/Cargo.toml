@@ -24,3 +24,4 @@ hotpath = ["hotpath/hotpath", "freya/hotpath"]
 
 [dev-dependencies]
 freya-testing.workspace = true
+tempfile.workspace = true

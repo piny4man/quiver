@@ -14,6 +14,10 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/piny4man/quiver/release
 
 This puts `quiver` (the command line) and `quiver-app` (the desktop app) in `~/.local/bin`. To update, run the same command again.
 
+The first time `quiver-app` runs, it adds Quiver to your app launcher. To add it without opening the app, run `quiver desktop install`. To take it out of the launcher, run `quiver desktop remove`.
+
+To uninstall, run `quiver uninstall`. It removes `quiver`, `quiver-app` and the launcher entry, and keeps your sets. To delete the sets, the sync settings and the keyring entries too, run `quiver uninstall --purge`.
+
 To build from source instead:
 
 ```sh

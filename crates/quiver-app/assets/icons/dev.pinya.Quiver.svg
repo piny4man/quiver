@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Placeholder until the logo (NUKE-273). -->
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="#18181b"/>
+  <g stroke-width="8" stroke-linecap="round" fill="none">
+    <path d="M36 92 L84 44" stroke="#0090ff"/>
+    <path d="M70 44 H84 V58" stroke="#0090ff"/>
+    <path d="M28 76 L60 44" stroke="#8e4ec6"/>
+    <path d="M46 44 H60 V58" stroke="#8e4ec6"/>
+    <path d="M52 100 L92 60" stroke="#30a46c"/>
+    <path d="M78 60 H92 V74" stroke="#30a46c"/>
+  </g>
+</svg>
