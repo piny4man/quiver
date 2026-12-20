@@ -81,14 +81,18 @@ impl Fixture {
 
     /// A fake `hyprctl` for `clients -j` and `activewindow -j`. Each state is
     /// `(calls, clients, active)`: once `calls` browser calls are logged,
-    /// Hyprland reports those client addresses and that focused window.
+    /// Hyprland reports those client addresses and that focused window. A
+    /// client written `0xa:zen` has the window class `zen`.
     fn hyprland(&mut self, timeout: Duration, states: &[(usize, &[&str], &str)]) {
         let hypr = self.root().join("hypr");
         fs::create_dir_all(&hypr).unwrap();
         for (calls, clients, active) in states {
             let list: Vec<String> = clients
                 .iter()
-                .map(|a| format!(r#"{{"address":"{a}"}}"#))
+                .map(|a| match a.split_once(':') {
+                    Some((a, class)) => format!(r#"{{"address":"{a}","class":"{class}"}}"#),
+                    None => format!(r#"{{"address":"{a}","class":"other"}}"#),
+                })
                 .collect();
             fs::write(
                 hypr.join(format!("{calls}-clients")),
@@ -325,6 +329,50 @@ fn zen_opens_last_url_in_new_window_then_prepends_the_rest() {
     }
 }
 
+/// Zen's window sync copies the tabs of open windows into a `--new-window`
+/// window. `--blank-window` opens one that window sync leaves alone, but Zen
+/// does not save a window opened that way when it is what starts Zen. So the
+/// first tab uses it only when a Zen window is already open.
+#[test]
+fn zen_opens_the_set_in_an_unsynced_window_when_zen_is_already_open() {
+    let mut fx = Fixture::new();
+    fx.fake_bin("zen");
+    fx.desktop("zen.desktop", "zen %u");
+    fx.set_default("zen.desktop");
+    fx.hyprland(
+        Duration::from_secs(3),
+        &[
+            (0, &["0xa:zen", "0xb"], "0xb"),
+            (1, &["0xa:zen", "0xb", "0xc:zen"], "0xc"),
+        ],
+    );
+
+    launch(&fx.env, &default_target()).unwrap();
+
+    let calls = fx.calls(3);
+    assert_eq!(calls[0], args(&["zen", "--blank-window", URLS[2]]));
+    for (call, url) in calls[1..].iter().zip([URLS[1], URLS[0]]) {
+        assert_eq!(call[..2], args(&["zen", "--data"]));
+        assert_eq!(redirect_target(&call[2]), url);
+    }
+}
+
+#[test]
+fn zen_opens_the_set_in_a_new_window_when_no_zen_window_is_open() {
+    let mut fx = Fixture::new();
+    fx.fake_bin("zen");
+    fx.desktop("zen.desktop", "zen %u");
+    fx.set_default("zen.desktop");
+    fx.hyprland(
+        Duration::from_secs(3),
+        &[(0, &["0xb"], "0xb"), (1, &["0xb", "0xc:zen"], "0xc")],
+    );
+
+    launch(&fx.env, &default_target()).unwrap();
+
+    assert_eq!(fx.calls(3)[0], args(&["zen", "--new-window", URLS[2]]));
+}
+
 #[test]
 fn zen_profile_from_profiles_ini_is_passed_with_dash_p() {
     let fx = Fixture::new();
@@ -352,6 +400,97 @@ fn zen_profile_from_profiles_ini_is_passed_with_dash_p() {
         fx.calls(1)[0],
         args(&["zen", "-P", "Default Profile", "--new-window", URLS[2]])
     );
+}
+
+/// Writes a Zen `profiles.ini` with `profiles` (name, directory) and each
+/// profile's `prefs.js`, in order, so the last one written is the newest.
+fn zen_profiles(fx: &Fixture, profiles: &[(&str, &str, &str)]) {
+    let root = fx.root().join("config/zen");
+    let mut ini = String::new();
+    for (i, (name, dir, prefs)) in profiles.iter().enumerate() {
+        ini.push_str(&format!("[Profile{i}]\nName={name}\nPath={dir}\n\n"));
+        fs::create_dir_all(root.join(dir)).unwrap();
+        let prefs_js = root.join(dir).join("prefs.js");
+        fs::write(&prefs_js, prefs).unwrap();
+        let modified = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + i as u64);
+        fs::File::options()
+            .write(true)
+            .open(&prefs_js)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+    fs::write(root.join("profiles.ini"), ini).unwrap();
+}
+
+const NEW_TABS_LAST: &str = "user_pref(\"zen.view.show-newtab-button-top\", false);\n";
+
+/// Zen puts new tabs last when "new tab button on top" is off, so the rest
+/// of the set goes in order after the first tab.
+fn assert_zen_opens_in_order(fx: &Fixture, profile: &[&str]) {
+    let calls = fx.calls(3);
+    let mut first = args(&["zen"]);
+    first.extend(args(profile));
+    first.extend(args(&["--new-window", URLS[0]]));
+    assert_eq!(calls[0], first);
+    for (call, url) in calls[1..].iter().zip([URLS[1], URLS[2]]) {
+        assert_eq!(call[call.len() - 2], "--data");
+        assert_eq!(redirect_target(&call[call.len() - 1]), url);
+    }
+}
+
+#[test]
+fn zen_appends_the_rest_in_order_when_new_tabs_go_last() {
+    let fx = Fixture::new();
+    fx.fake_bin("zen");
+    fx.desktop("zen.desktop", "zen %u");
+    fx.set_default("zen.desktop");
+    zen_profiles(&fx, &[("Default", "abc.Default", NEW_TABS_LAST)]);
+
+    launch(&fx.env, &default_target()).unwrap();
+
+    assert_zen_opens_in_order(&fx, &[]);
+}
+
+/// Without a profile in the set, Zen opens the one in use: the profile whose
+/// `prefs.js` Zen wrote last.
+#[test]
+fn zen_reads_the_tab_order_from_the_profile_used_last() {
+    let fx = Fixture::new();
+    fx.fake_bin("zen");
+    fx.desktop("zen.desktop", "zen %u");
+    fx.set_default("zen.desktop");
+    zen_profiles(
+        &fx,
+        &[("Old", "a.Old", ""), ("Daily", "b.Daily", NEW_TABS_LAST)],
+    );
+
+    launch(&fx.env, &default_target()).unwrap();
+
+    assert_zen_opens_in_order(&fx, &[]);
+}
+
+#[test]
+fn zen_reads_the_tab_order_from_the_sets_profile() {
+    let fx = Fixture::new();
+    fx.fake_bin("zen");
+    fx.desktop("zen.desktop", "zen %u");
+    fx.set_default("zen.desktop");
+    zen_profiles(
+        &fx,
+        &[("Work", "a.Work", NEW_TABS_LAST), ("Daily", "b.Daily", "")],
+    );
+
+    launch(
+        &fx.env,
+        &set(LaunchTarget {
+            browser: None,
+            profile: Some("Work".into()),
+        }),
+    )
+    .unwrap();
+
+    assert_zen_opens_in_order(&fx, &["-P", "Work"]);
 }
 
 /// Firefox's `--new-window` takes one URL: with more, the set splits over

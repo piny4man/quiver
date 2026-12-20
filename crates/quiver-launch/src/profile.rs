@@ -183,3 +183,28 @@ fn parse_profiles_ini(root: &Path, text: &str) -> Vec<MozillaProfile> {
         })
         .collect()
 }
+
+/// Whether Zen puts new tabs first in `profile`, or else in the profile Zen
+/// uses: the one whose `prefs.js` it wrote last. Zen's default is first.
+pub(crate) fn zen_new_tabs_first(
+    env: &Environment,
+    browser: &DetectedBrowser,
+    profile: Option<&str>,
+) -> bool {
+    let prefs = mozilla_profiles(env, browser)
+        .into_iter()
+        .filter(|p| profile.is_none_or(|name| p.name == name))
+        .filter_map(|p| {
+            let path = p.dir.join("prefs.js");
+            let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+            Some((modified, path))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .and_then(|(_, path)| std::fs::read_to_string(path).ok());
+    prefs.is_none_or(|text| {
+        !text.lines().any(|line| {
+            let line: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            line == r#"user_pref("zen.view.show-newtab-button-top",false);"#
+        })
+    })
+}

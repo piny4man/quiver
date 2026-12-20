@@ -51,7 +51,7 @@ The sequence `--new-window A`, wait for the new window to be focused, then `--ne
    - Quiver must **not** write this file into the user's profile. It is a user setting. Document it as a recommended setting instead.
 2. **Window sync.** `zen.window-sync.enabled` (default `true`) mirrors the tab list across windows. A "new window with only this set" is impossible while it is on.
    - With it off, the extra URLs of a single call go to the most recent window, not the new one. That is why the sequenced call is needed.
-3. **Tab insertion order.** Zen puts new tabs at the top (`zen.view.show-newtab-button-top`). The window's own first tab stays at the bottom. So the window opens with the last URL, and the tabs are added from last to first.
+3. **Tab insertion order.** Zen puts new tabs at the top (`zen.view.show-newtab-button-top`). The window's own first tab stays at the bottom. So the window opens with the last URL, and the tabs are added from last to first. When that pref is `false`, new tabs go last, so Quiver opens the first URL and adds the rest in order. Quiver reads the pref from the set's profile's `prefs.js`, or else from the profile whose `prefs.js` was written last.
 
 ### Sequenced Zen recipe
 
@@ -82,12 +82,24 @@ Checked 2026-12-20 on Zen 1.27b, with a throwaway profile and the Little Zen set
 - On a cold start, one window held exactly Q1 Q2 Q3.
 - Window sync (quirk 2) still copies the other windows' tabs into the new window while it is on.
 
+### Unsynced window (Zen 1.25 and later, NUKE-286)
+
+`--blank-window [<url>]` opens a window with `_zenStartupSyncFlag = 'unsynced'`. `ZenWindowSync.sys.mjs` then leaves it out of window sync, so it holds only its own tabs. The flag is in Zen's `BrowserContentHandler-sys-mjs.patch` since 1.25.
+
+A `--blank-window` window that is what starts Zen is never written to the session file, so the set is lost on restart. So Quiver uses `--blank-window` for the first tab only when `hyprctl clients` shows a Zen window (class `zen…` or `app.zen_browser.zen`). Otherwise, and without Hyprland, it uses `--new-window`. With no Zen window open, there is nothing for window sync to copy in.
+
+Checked 2026-12-20 on Zen 1.27b, throwaway profile, window sync and Little Zen on:
+
+- Zen already running: the set's window held exactly Q1 Q2 Q3 in order. The open window kept only its own tabs. After a restart both windows came back, still separate.
+- Cold start with `--blank-window`: one window with Q1 Q2 Q3, but the session file stayed empty, and after a restart only Zen's welcome tabs came back.
+- Cold start with `--new-window`: Q1 Q2 Q3, saved, and back after a restart.
+
 The wait is fragile. v0 should poll for the window, with a timeout, and fall back to "open all, accept Little Zen".
 
 ## Decision
 
 - **Brave/Chromium: GO.** It is one call and fully meets the spec.
-- **Zen: GO, degraded.** v0 ships the sequenced recipe and puts the two Zen prefs on a "recommended settings" help page. Without those prefs, the set still opens, but in popups or synced windows. Do not edit user profiles. Since NUKE-284 the tabs after the first go through `--data`, so they no longer open in Little Zen.
+- **Zen: GO, degraded.** v0 ships the sequenced recipe and puts the two Zen prefs on a "recommended settings" help page. Without those prefs, the set still opens, but in popups or synced windows. Do not edit user profiles. Since NUKE-284 the tabs after the first go through `--data`, so they no longer open in Little Zen. Since NUKE-286, when Zen is already open, the first tab goes through `--blank-window`, so window sync no longer copies other windows' tabs into the set's window. Each `--data` page also carries a refresh after one second and a link to its URL, in case its script does not run: a user once saw a tab stay on the page.
 - **Firefox: GO, sequenced.** One window needs the sequence `--new-window u1`, wait, then `--new-tab u2` … `uN` in order. A single `--new-window u1 u2 u3` call splits the set across two windows. Tested with Firefox Developer Edition.
 - **Flatpak: out of scope.** Not a requirement.
 - Detection uses mimeapps.list parsing, with `xdg-settings` as a fallback.
