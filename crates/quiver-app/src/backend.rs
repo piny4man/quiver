@@ -15,6 +15,8 @@ use url::Url;
 use uuid::Uuid;
 
 pub type OpenFuture = Pin<Box<dyn Future<Output = Result<String, String>>>>;
+/// Resolves to the browser windows that are open.
+pub type CaptureFuture = Pin<Box<dyn Future<Output = Result<Vec<Window>, String>>>>;
 /// Resolves to how long the relay took to accept us.
 pub type RelayFuture = Pin<Box<dyn Future<Output = Result<Duration, String>>>>;
 /// Resolves to a pairing ticket, or to the name of the device just paired.
@@ -64,7 +66,7 @@ pub trait Backend {
     fn open(&self, set: TabSet) -> OpenFuture;
     /// Reads the windows the default browser has open. Never writes to the
     /// browser's files.
-    fn capture(&self) -> Result<Vec<Window>, String>;
+    fn capture(&self) -> CaptureFuture;
     /// Deletes the set. The store keeps a tombstone so sync can see it.
     fn delete(&self, id: Uuid) -> Result<(), String>;
     /// This machine's sync settings and whether a relay token is saved.
@@ -180,8 +182,13 @@ impl Backend for StoreBackend {
         })
     }
 
-    fn capture(&self) -> Result<Vec<Window>, String> {
-        quiver_launch::capture(&self.env, &LaunchTarget::default()).map_err(|e| e.to_string())
+    fn capture(&self) -> CaptureFuture {
+        let env = self.env.clone();
+        // Reading a large session file takes a moment; keep it off the UI thread.
+        let task = self.runtime.spawn_blocking(move || {
+            quiver_launch::capture(&env, &LaunchTarget::default()).map_err(|e| e.to_string())
+        });
+        Box::pin(async move { task.await.map_err(|e| format!("capture crashed: {e}"))? })
     }
 
     fn delete(&self, id: Uuid) -> Result<(), String> {
@@ -422,7 +429,7 @@ mod tests {
             .unwrap();
         let backend = backend(&runtime);
 
-        assert!(backend.capture().is_err());
+        assert!(runtime.block_on(backend.capture()).is_err());
     }
 
     #[test]

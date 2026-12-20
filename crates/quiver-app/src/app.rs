@@ -1,5 +1,6 @@
 //! App root: the list of sets on the left, the editor (or the window
-//! picker while capturing) on the right, and a status line for results.
+//! picker while capturing) on the right, with the result of the last action
+//! above it.
 
 use std::rc::Rc;
 
@@ -28,13 +29,15 @@ struct SetSummary {
 #[derive(Clone)]
 enum Pane {
     Empty,
+    /// Reading the browser windows to capture.
+    Capturing,
     /// The windows to pick from while capturing.
     Picking(Vec<Window>),
     Set(Uuid),
     Sync(SyncState),
 }
 
-/// Result of the last action, shown under the set list.
+/// Result of the last action, shown above the main pane until dismissed.
 #[derive(Clone, PartialEq)]
 enum Status {
     Info(String),
@@ -56,6 +59,8 @@ impl App for QuiverApp {
     #[cfg_attr(feature = "hotpath", hotpath::measure(label = "QuiverApp::render"))]
     fn render(&self) -> impl IntoElement {
         let theme = use_init_theme(quiver_theme);
+        // Tasks started by a button outlive it: they belong to the app.
+        let scope = current_scope_id();
         // The Sync screen reaches the backend through context.
         use_provide_context(|| self.backend.clone());
         let mut sets = use_state(|| self.sets.clone());
@@ -133,19 +138,33 @@ impl App for QuiverApp {
         let on_capture = {
             let backend = self.backend.clone();
             let save_window = save_window.clone();
-            move |_: Event<PressEventData>| match backend.capture() {
-                Ok(windows) if windows.is_empty() => {
-                    pane.set(Pane::Empty);
-                    status.set(Some(Status::Error(
-                        "No open window has web pages to capture".into(),
-                    )));
-                }
-                Ok(mut windows) if windows.len() == 1 => save_window(windows.remove(0)),
-                Ok(windows) => {
-                    status.set(None);
-                    pane.set(Pane::Picking(windows));
-                }
-                Err(e) => status.set(Some(Status::Error(format!("Could not capture: {e}")))),
+            move |_: Event<PressEventData>| {
+                let capturing = backend.capture();
+                status.set(None);
+                pane.set(Pane::Capturing);
+                let save_window = save_window.clone();
+                let read = async move {
+                    let windows = capturing.await;
+                    // The user may have moved on while the windows were read.
+                    if !matches!(*pane.peek(), Pane::Capturing) {
+                        return;
+                    }
+                    match windows {
+                        Ok(windows) if windows.is_empty() => {
+                            pane.set(Pane::Empty);
+                            status.set(Some(Status::Error(
+                                "No open window has web pages to capture".into(),
+                            )));
+                        }
+                        Ok(mut windows) if windows.len() == 1 => save_window(windows.remove(0)),
+                        Ok(windows) => pane.set(Pane::Picking(windows)),
+                        Err(e) => {
+                            pane.set(Pane::Empty);
+                            status.set(Some(Status::Error(format!("Could not capture: {e}"))));
+                        }
+                    }
+                };
+                spawn_in_scope(read, scope);
             }
         };
         let on_cancel_capture = move |_: Event<PressEventData>| pane.set(Pane::Empty);
@@ -249,9 +268,29 @@ impl App for QuiverApp {
                 row.flat()
             }
         });
-        let status_line = status.read().clone().map(|status| match status {
-            Status::Info(text) => label().color(colors.text_secondary).text(text),
-            Status::Error(text) => label().color(colors.error).text(text),
+        let capturing = matches!(shown, Pane::Capturing);
+        let on_dismiss = move |_: Event<PressEventData>| status.set(None);
+        let banner = status.read().clone().map(|status| {
+            let (text, color) = match status {
+                Status::Info(text) => (text, colors.text_secondary),
+                Status::Error(text) => (text, colors.error),
+            };
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .padding((8., 8., 8., 16.))
+                .spacing(8.)
+                .background(colors.surface_primary)
+                .child(label().width(Size::flex(1.)).color(color).text(text))
+                .child(
+                    Button::new()
+                        .compact()
+                        .flat()
+                        .on_press(on_dismiss)
+                        .child("Dismiss"),
+                )
         });
         let editing = current.and_then(|id| sets.read().iter().find(|s| s.id == id).cloned());
         let main = match (shown, editing) {
@@ -300,6 +339,15 @@ impl App for QuiverApp {
                     )
                     .into_element()
             }
+            (Pane::Capturing, _) => rect()
+                .expanded()
+                .center()
+                .child(
+                    label()
+                        .color(colors.text_secondary)
+                        .text("Reading the browser windows…"),
+                )
+                .into_element(),
             (Pane::Sync(state), _) => SyncPanel::new(state).into_element(),
             (Pane::Set(_), Some(set)) => Editor::new(set.clone(), on_save, on_open, on_delete)
                 .key(set.id)
@@ -347,6 +395,7 @@ impl App for QuiverApp {
                         Button::new()
                             .outline()
                             .expanded()
+                            .enabled(!capturing)
                             .on_press(on_capture)
                             .child("Capture window"),
                     )
@@ -356,7 +405,6 @@ impl App for QuiverApp {
                             .spacing(4.)
                             .children(rows),
                     )
-                    .maybe_child(status_line)
                     .child(
                         Button::new()
                             .flat()
@@ -369,7 +417,14 @@ impl App for QuiverApp {
                 rect()
                     .width(Size::flex(1.))
                     .height(Size::fill())
-                    .child(main),
+                    .content(Content::Flex)
+                    .maybe_child(banner)
+                    .child(
+                        rect()
+                            .width(Size::fill())
+                            .height(Size::flex(1.))
+                            .child(main),
+                    ),
             )
     }
 }
@@ -411,8 +466,11 @@ mod tests {
     use quiver_sync::PeerStatus;
 
     use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+
     use crate::backend::{
-        Device, DeviceStatuses, KeyringToken, OpenFuture, PairFuture, RelayFuture,
+        CaptureFuture, Device, DeviceStatuses, KeyringToken, OpenFuture, PairFuture, RelayFuture,
     };
 
     struct FakeBackend {
@@ -458,7 +516,7 @@ mod tests {
         }
 
         /// Resolves to `result`, after `release` when holding.
-        fn later(&self, result: Result<String, String>) -> PairFuture {
+        fn later<T: 'static>(&self, result: T) -> Pin<Box<dyn Future<Output = T>>> {
             if !self.hold.get() {
                 return Box::pin(std::future::ready(result));
             }
@@ -522,8 +580,8 @@ mod tests {
             Ok(created)
         }
 
-        fn capture(&self) -> Result<Vec<Window>, String> {
-            self.windows.clone()
+        fn capture(&self) -> CaptureFuture {
+            self.later(self.windows.clone())
         }
 
         fn delete(&self, id: Uuid) -> Result<(), String> {
@@ -1341,11 +1399,27 @@ mod tests {
         turn_sync_on(&mut runner);
 
         click(&mut runner, "Remove token");
+        assert_eq!(backend.forgotten.get(), 0, "asks first");
+
+        click(&mut runner, "Confirm remove");
 
         assert_eq!(backend.forgotten.get(), 1);
         assert!(!has_text(&runner, TOKEN_SAVED));
         assert!(has_text(&runner, "Removed the token from the keyring"));
         assert!(has_text(&runner, TOKEN_FIELD), "asks for a new one");
+    }
+
+    #[test]
+    fn token_removal_can_be_called_off() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
+        turn_sync_on(&mut runner);
+
+        click(&mut runner, "Remove token");
+        click(&mut runner, "Keep");
+
+        assert_eq!(backend.forgotten.get(), 0);
+        assert!(has_text(&runner, TOKEN_SAVED));
+        assert!(has_text(&runner, "Remove token"));
     }
 
     #[test]
@@ -1656,6 +1730,42 @@ mod tests {
             .collect();
         set
     }
+
+    #[test]
+    fn errors_show_in_the_main_pane_until_dismissed() {
+        let (mut runner, _) = launch_capturing(Err("no session file found for brave".into()));
+        click(&mut runner, "Capture window");
+
+        let error = "Could not capture: no session file found for brave";
+        let (x, _) = center_of(&runner, error);
+        assert!(x > 260., "shown right of the sidebar, at x = {x}");
+
+        click(&mut runner, "Dismiss");
+        assert!(!has_text(&runner, error), "{:?}", texts(&runner));
+    }
+
+    #[test]
+    fn capture_shows_it_is_reading_the_windows() {
+        let backend = FakeBackend {
+            windows: Ok(vec![
+                window("Docs", &["https://d.example/"], false),
+                window("News", &["https://n.example/"], true),
+            ]),
+            ..FakeBackend::default()
+        };
+        backend.hold.set(true);
+        let (mut runner, backend) = launch_with(backend);
+
+        click(&mut runner, "Capture window");
+        assert!(has_text(&runner, CAPTURING), "{:?}", texts(&runner));
+
+        backend.release();
+        runner.poll_n(Duration::from_millis(1), 3);
+        assert!(!has_text(&runner, CAPTURING));
+        assert!(has_text(&runner, "Pick a window to save as a set"));
+    }
+
+    const CAPTURING: &str = "Reading the browser windows…";
 
     /// Times `action` plus the event, layout and paint work it causes.
     fn timed(runner: &mut TestingRunner, what: &str, action: impl FnOnce(&mut TestingRunner)) {
