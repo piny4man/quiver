@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -117,6 +118,10 @@ pub trait Backend {
     fn remove_device(&self, id: &str) -> Result<(), String>;
     /// Puts `text` on the system clipboard.
     fn copy(&self, text: String) -> Result<(), String>;
+    /// The folder that holds the database, for backups.
+    fn data_dir(&self) -> PathBuf;
+    /// Opens a web address or a folder in the user's default app.
+    fn open_external(&self, target: &str) -> Result<(), String>;
 }
 
 /// Why a device the user picked cannot be changed.
@@ -348,6 +353,28 @@ impl Backend for StoreBackend {
         freya::prelude::Clipboard::set(text)
             .map_err(|_| "the clipboard is not available".to_owned())
     }
+
+    fn data_dir(&self) -> PathBuf {
+        data_dir(&self.env)
+    }
+
+    fn open_external(&self, target: &str) -> Result<(), String> {
+        let mut child = std::process::Command::new("xdg-open")
+            .arg(target)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("could not run xdg-open: {e}"))?;
+        // Reap it, so it does not linger as a zombie.
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    }
+}
+
+/// `$XDG_DATA_HOME/quiver`: the database lives here, shared with the CLI.
+pub fn data_dir(env: &Environment) -> PathBuf {
+    env.data_home.join("quiver")
 }
 
 impl StoreBackend {
@@ -538,5 +565,17 @@ mod tests {
             backend.delete(gone.id).is_err(),
             "a deleted set cannot be deleted again"
         );
+    }
+
+    #[test]
+    fn data_is_kept_in_the_quiver_folder_under_the_data_home() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = backend(&runtime);
+
+        assert_eq!(backend.data_dir(), PathBuf::from("/nonexistent/quiver"));
     }
 }

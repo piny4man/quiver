@@ -9,6 +9,7 @@ use quiver_core::TabSet;
 use quiver_launch::{CAPTURE_BROWSERS, Window};
 use uuid::Uuid;
 
+use crate::about::AboutPanel;
 use crate::backend::{Backend, CaptureError, SyncState};
 use crate::desktop;
 use crate::editor::Editor;
@@ -41,6 +42,7 @@ enum Pane {
     NoBrowser(Option<String>),
     Set(Uuid),
     Sync(SyncState),
+    About,
 }
 
 /// Result of the last action, shown above the main pane until dismissed.
@@ -209,7 +211,7 @@ impl App for QuiverApp {
                     if search.is_focused() {
                         filter.set(String::new());
                     }
-                    if matches!(*pane.peek(), Pane::Picking(_) | Pane::Sync(_)) {
+                    if matches!(*pane.peek(), Pane::Picking(_) | Pane::Sync(_) | Pane::About) {
                         pane.set(Pane::Empty);
                     }
                     return;
@@ -407,6 +409,9 @@ impl App for QuiverApp {
                 SyncPanel::new(state, EventHandler::new(move |()| pane.set(Pane::Empty)))
                     .into_element()
             }
+            (Pane::About, _) => {
+                AboutPanel::new(EventHandler::new(move |()| pane.set(Pane::Empty))).into_element()
+            }
             (Pane::Set(_), Some(set)) => Editor::new(set.clone(), on_save, on_open, on_delete)
                 .key(set.id)
                 .into_element(),
@@ -566,11 +571,27 @@ impl App for QuiverApp {
                         move |()| on_sync(())
                     })))
                     .child(
-                        Button::new()
-                            .flat()
-                            .expanded()
-                            .on_press(move |_: Event<PressEventData>| on_sync(()))
-                            .child("Sync settings"),
+                        rect()
+                            .width(Size::fill())
+                            .horizontal()
+                            .content(Content::Flex)
+                            .spacing(GAP)
+                            .child(
+                                Button::new()
+                                    .flat()
+                                    .width(Size::flex(1.))
+                                    .on_press(move |_: Event<PressEventData>| on_sync(()))
+                                    .child("Sync settings"),
+                            )
+                            .child(
+                                Button::new()
+                                    .flat()
+                                    .on_press(move |_: Event<PressEventData>| {
+                                        status.set(None);
+                                        pane.set(Pane::About);
+                                    })
+                                    .child("About"),
+                            ),
                     ),
             )
             .child(
@@ -733,6 +754,10 @@ mod tests {
         /// The device a redeemed ticket pairs with, or why it fails.
         join_result: Result<Device, String>,
         copied: RefCell<Vec<String>>,
+        /// Web addresses and folders opened, in order.
+        externals: RefCell<Vec<String>>,
+        /// Why opening one fails, if it does.
+        open_external_error: Option<String>,
         /// When set, tickets and pairings wait until the test calls `release`,
         /// like the real ones that wait on the network.
         hold: Cell<bool>,
@@ -789,6 +814,8 @@ mod tests {
                 joined: RefCell::default(),
                 join_result: Ok(device("ffff0000", Some("Laptop"), PeerStatus::default())),
                 copied: RefCell::default(),
+                externals: RefCell::default(),
+                open_external_error: None,
                 hold: Cell::new(false),
                 held: RefCell::default(),
             }
@@ -916,7 +943,21 @@ mod tests {
             self.copied.borrow_mut().push(text);
             Ok(())
         }
+
+        fn data_dir(&self) -> std::path::PathBuf {
+            DATA_DIR.into()
+        }
+
+        fn open_external(&self, target: &str) -> Result<(), String> {
+            if let Some(e) = &self.open_external_error {
+                return Err(e.clone());
+            }
+            self.externals.borrow_mut().push(target.to_owned());
+            Ok(())
+        }
     }
+
+    const DATA_DIR: &str = "/home/me/.local/share/quiver";
 
     const TICKET: &str = "QUIVER-AEAQCAIBAEAQCAIB";
 
@@ -2704,5 +2745,89 @@ mod tests {
         assert!(px < cx, "plus first");
         assert!(cy < sy, "above the search");
         assert_eq!(icons(&runner, "Capture").len(), 1, "capture has an icon");
+    }
+
+    #[test]
+    fn about_shows_the_version_and_license() {
+        let (mut runner, _) = launch();
+
+        click(&mut runner, "About");
+
+        assert!(has_text(
+            &runner,
+            &format!("Version {}", crate::about::VERSION)
+        ));
+        assert!(has_text(&runner, "GPL-3.0-or-later"));
+        assert_eq!(image_labels(&runner), ["Quiver"], "the logo");
+    }
+
+    #[test]
+    fn about_opens_the_website() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "About");
+
+        click(&mut runner, "quiver.pinya.dev");
+
+        assert_eq!(*backend.externals.borrow(), [crate::about::WEBSITE]);
+    }
+
+    #[test]
+    fn about_shows_where_the_data_is_kept() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "About");
+        assert!(has_text(&runner, DATA_DIR));
+
+        click(&mut runner, "Copy path");
+        click(&mut runner, "Open folder");
+
+        assert_eq!(*backend.copied.borrow(), [DATA_DIR]);
+        assert_eq!(*backend.externals.borrow(), [DATA_DIR]);
+    }
+
+    #[test]
+    fn about_says_when_a_link_cannot_be_opened() {
+        let (mut runner, _) = launch_with(FakeBackend {
+            open_external_error: Some("no xdg-open".into()),
+            ..FakeBackend::default()
+        });
+        click(&mut runner, "About");
+
+        click(&mut runner, "quiver.pinya.dev");
+
+        assert!(has_text(&runner, "Could not open it: no xdg-open"));
+    }
+
+    #[test]
+    fn about_can_be_closed() {
+        let (mut runner, _) = launch_sets(FakeBackend::default(), Vec::new());
+        click(&mut runner, "About");
+        assert!(has_text(&runner, "GPL-3.0-or-later"));
+
+        click(&mut runner, "Close");
+
+        assert!(!has_text(&runner, "GPL-3.0-or-later"));
+        assert!(has_text(&runner, "Welcome to Quiver"), "home again");
+    }
+
+    #[test]
+    fn escape_closes_about() {
+        let (mut runner, _) = launch();
+        click(&mut runner, "About");
+
+        press_escape(&mut runner);
+
+        assert!(!has_text(&runner, "GPL-3.0-or-later"));
+    }
+
+    #[test]
+    fn about_sits_beside_sync_settings_at_the_bottom() {
+        let (runner, _) = launch();
+
+        let (ax, ay) = input_or_label(&runner, "About");
+        let (sx, sy) = input_or_label(&runner, "Sync settings");
+
+        assert!((ay - sy).abs() < 1., "same row: {ay} vs {sy}");
+        assert!(sx < ax, "Sync settings first");
+        assert!(ay > 700., "at the bottom: {ay}");
     }
 }
