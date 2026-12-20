@@ -6,6 +6,8 @@ mod backend;
 pub mod desktop;
 mod devices;
 mod editor;
+mod icons;
+mod layout;
 mod palette;
 mod sync;
 mod sync_indicator;

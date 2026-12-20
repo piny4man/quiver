@@ -11,6 +11,8 @@ use freya::prelude::*;
 use quiver_sync::PeerStatus;
 
 use crate::backend::{Backend, Device};
+use crate::icons::{Icon, IconButton};
+use crate::layout::{GAP, GAP_SECTION, GAP_SMALL, GAP_TIGHT};
 
 /// Result of the last device action, shown under the section.
 #[derive(Clone, PartialEq)]
@@ -216,14 +218,14 @@ impl Component for DevicesSection {
                     .into_element(),
                 Invite::Ready(text) => rect()
                     .width(Size::fill())
-                    .spacing(6.)
+                    .spacing(GAP_SMALL)
                     .child(
                         rect()
                             .horizontal()
                             .width(Size::fill())
                             .content(Content::Flex)
                             .cross_align(Alignment::Center)
-                            .spacing(8.)
+                            .spacing(GAP)
                             .child(
                                 label()
                                     .width(Size::flex(1.))
@@ -245,7 +247,7 @@ impl Component for DevicesSection {
 
         rect()
             .width(Size::fill())
-            .spacing(10.)
+            .spacing(GAP_SECTION)
             .child(label().subtitle().text("Devices"))
             .children(rows)
             .child(offer)
@@ -255,7 +257,7 @@ impl Component for DevicesSection {
                     .width(Size::fill())
                     .content(Content::Flex)
                     .cross_align(Alignment::Center)
-                    .spacing(8.)
+                    .spacing(GAP)
                     .child(
                         rect().width(Size::flex(1.)).child(
                             Input::new(ticket)
@@ -371,7 +373,7 @@ impl Component for DeviceRow {
         };
         let details = rect()
             .width(Size::flex(1.))
-            .spacing(2.)
+            .spacing(GAP_TIGHT)
             .child(display_name(&self.device))
             .child(label().caption().color(status_color).text(status));
         let row = rect()
@@ -379,25 +381,21 @@ impl Component for DeviceRow {
             .width(Size::fill())
             .content(Content::Flex)
             .cross_align(Alignment::Center)
-            .spacing(8.);
+            .spacing(GAP);
 
         match *mode.read() {
             RowMode::Idle => row
                 .child(details)
-                .child(
-                    Button::new()
-                        .compact()
-                        .flat()
-                        .on_press(on_start_rename)
-                        .child("Rename"),
-                )
-                .child(
-                    Button::new()
-                        .compact()
-                        .flat()
-                        .on_press(on_ask_remove)
-                        .child(label().color(colors.error).text("Remove")),
-                ),
+                .child(IconButton::new(
+                    Icon::Rename,
+                    "Rename device",
+                    on_start_rename,
+                ))
+                .child(IconButton::new(
+                    Icon::Remove,
+                    "Remove device",
+                    on_ask_remove,
+                )),
             RowMode::Renaming => row
                 .child(
                     rect().width(Size::flex(1.)).child(
