@@ -1,6 +1,7 @@
 //! The Quiver desktop app. The `quiver-app` binary in the `quiver` package
 //! calls [`run`].
 
+mod about;
 mod app;
 mod backend;
 pub mod desktop;
@@ -73,5 +74,5 @@ fn add_to_launcher(env: &Environment) {
 
 /// `$XDG_DATA_HOME/quiver/quiver.db`, shared with the CLI.
 fn database_path(env: &Environment) -> PathBuf {
-    env.data_home.join("quiver").join("quiver.db")
+    backend::data_dir(env).join("quiver.db")
 }
