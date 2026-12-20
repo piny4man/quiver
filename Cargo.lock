@@ -5191,7 +5191,7 @@ dependencies = [
 
 [[package]]
 name = "quiver"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "hotpath",
@@ -5209,7 +5209,7 @@ dependencies = [
 
 [[package]]
 name = "quiver-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "freya",
@@ -5227,7 +5227,7 @@ dependencies = [
 
 [[package]]
 name = "quiver-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "sqlx",
@@ -5240,7 +5240,7 @@ dependencies = [
 
 [[package]]
 name = "quiver-launch"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "lz4_flex",
@@ -5254,7 +5254,7 @@ dependencies = [
 
 [[package]]
 name = "quiver-sync"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "data-encoding",
