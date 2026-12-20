@@ -2,8 +2,8 @@
 //!
 //! The files go under `$XDG_DATA_HOME`: `applications/<APP_ID>.desktop` and
 //! the icons in `icons/hicolor`. The icons are built into the binary.
-//! The PNGs are rendered from the SVG with
-//! `rsvg-convert -w N -h N dev.pinya.Quiver.svg -o N.png`.
+//! The PNGs are rendered from the SVGs by `assets/icons/render.sh`: 16 and
+//! 32 px from `small.svg`, the rest from `dev.pinya.Quiver.svg`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -155,6 +155,74 @@ mod tests {
     fn each_icon_is_the_size_it_is_installed_as() {
         for (size, png) in PNGS {
             assert_eq!(png_size(png), (size, size), "{size}.png");
+        }
+    }
+
+    /// The brand palette the app's theme uses: tile, opening, then the
+    /// three arrows.
+    fn brand() -> [(&'static str, [u8; 3]); 5] {
+        use crate::theme::brand::*;
+
+        [
+            ("tile", TILE),
+            ("opening", OPENING),
+            ("red", RED),
+            ("yellow", YELLOW),
+            ("cyan", CYAN),
+        ]
+        .map(|(name, color)| (name, [color.r(), color.g(), color.b()]))
+    }
+
+    /// Every `#rrggbb` colour the SVG uses.
+    fn svg_colours(svg: &str) -> Vec<[u8; 3]> {
+        let mut colours: Vec<[u8; 3]> = svg
+            .match_indices('#')
+            .filter_map(|(at, _)| {
+                let hex = svg.get(at + 1..at + 7)?;
+                let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+                Some([channel(0)?, channel(2)?, channel(4)?])
+            })
+            .collect();
+        colours.sort();
+        colours.dedup();
+        colours
+    }
+
+    /// The RGB of every opaque pixel in a PNG.
+    fn opaque_pixels(png: &[u8]) -> Vec<[u8; 3]> {
+        let mut decoder = ::png::Decoder::new(io::Cursor::new(png));
+        decoder.set_transformations(::png::Transformations::EXPAND);
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let frame = reader.next_frame(&mut buf).unwrap();
+        let channels = frame.color_type.samples();
+        buf[..frame.buffer_size()]
+            .chunks(channels)
+            .filter(|px| channels != 4 || px[3] == 255)
+            .map(|px| [px[0], px[1], px[2]])
+            .collect()
+    }
+
+    #[test]
+    fn the_icon_is_drawn_in_the_brand_palette() {
+        let small = include_bytes!("../assets/icons/small.svg");
+        let mut brand: Vec<[u8; 3]> = brand().iter().map(|(_, rgb)| *rgb).collect();
+        brand.sort();
+
+        for (name, svg) in [("dev.pinya.Quiver.svg", SVG), ("small.svg", small)] {
+            let svg = std::str::from_utf8(svg).unwrap();
+            assert_eq!(svg_colours(svg), brand, "{name}");
+        }
+    }
+
+    #[test]
+    fn each_png_is_rendered_from_the_current_icon() {
+        for (size, png) in PNGS {
+            let pixels = opaque_pixels(png);
+            for (name, rgb) in brand() {
+                let close = |px: &[u8; 3]| px.iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 24);
+                assert!(pixels.iter().any(close), "{size}.png has no {name}");
+            }
         }
     }
 

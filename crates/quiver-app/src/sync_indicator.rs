@@ -66,7 +66,7 @@ impl Component for SyncIndicator {
             }
         });
 
-        let Some((text, failed)) = summary(&activity.read(), &statuses.read(), Utc::now()) else {
+        let Some((text, tone)) = summary(&activity.read(), &statuses.read(), Utc::now()) else {
             return rect().into_element();
         };
         let colors = theme.read().colors.clone();
@@ -82,10 +82,10 @@ impl Component for SyncIndicator {
                     .width(Size::fill())
                     .max_lines(2)
                     .text_overflow(TextOverflow::Ellipsis)
-                    .color(if failed {
-                        colors.error
-                    } else {
-                        colors.text_secondary
+                    .color(match tone {
+                        Tone::Quiet => colors.text_secondary,
+                        Tone::Busy => colors.warning,
+                        Tone::Failed => colors.error,
                     })
                     .text(text),
             )
@@ -93,16 +93,26 @@ impl Component for SyncIndicator {
     }
 }
 
-/// What the indicator says, and whether it is a failure. `None` hides it.
+/// How the indicator's text is coloured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    /// Nothing running: the last sync's time.
+    Quiet,
+    /// A sync is running.
+    Busy,
+    Failed,
+}
+
+/// What the indicator says, and its tone. `None` hides it.
 fn summary(
     activity: &SyncActivity,
     statuses: &HashMap<String, PeerStatus>,
     now: DateTime<Utc>,
-) -> Option<(String, bool)> {
+) -> Option<(String, Tone)> {
     match activity {
         SyncActivity::Off => None,
-        SyncActivity::Syncing => Some(("Syncing…".into(), false)),
-        SyncActivity::Failed(reason) => Some((format!("Could not sync: {reason}"), true)),
+        SyncActivity::Syncing => Some(("Syncing…".into(), Tone::Busy)),
+        SyncActivity::Failed(reason) => Some((format!("Could not sync: {reason}"), Tone::Failed)),
         SyncActivity::Idle => {
             let mut ids: Vec<_> = statuses.keys().collect();
             ids.sort();
@@ -110,7 +120,38 @@ fn summary(
                 last_sync: statuses.values().filter_map(|s| s.last_sync).max(),
                 error: ids.into_iter().find_map(|id| statuses[id].error.clone()),
             };
-            Some(status_line(&all, now))
+            let (text, failed) = status_line(&all, now);
+            Some((text, if failed { Tone::Failed } else { Tone::Quiet }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary_of(activity: SyncActivity) -> (String, Tone) {
+        summary(&activity, &HashMap::new(), Utc::now()).expect("shown")
+    }
+
+    #[test]
+    fn a_running_sync_is_shown_as_busy() {
+        assert_eq!(
+            summary_of(SyncActivity::Syncing),
+            ("Syncing…".into(), Tone::Busy)
+        );
+    }
+
+    #[test]
+    fn a_failed_sync_is_shown_as_failed() {
+        let (text, tone) = summary_of(SyncActivity::Failed("offline".into()));
+
+        assert_eq!(text, "Could not sync: offline");
+        assert_eq!(tone, Tone::Failed);
+    }
+
+    #[test]
+    fn hides_while_sync_is_off() {
+        assert!(summary(&SyncActivity::Off, &HashMap::new(), Utc::now()).is_none());
     }
 }

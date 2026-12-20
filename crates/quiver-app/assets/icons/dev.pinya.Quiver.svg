@@ -1,12 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <!-- Placeholder until the logo (NUKE-273). -->
+  <!-- Quiver: three nested arrowheads leaving the quiver's opening (the
+       bottom-left quarter circle). Palette and rules: docs/brand.md. -->
+  <defs>
+    <clipPath id="tile"><rect x="8" y="8" width="112" height="112" rx="24"/></clipPath>
+  </defs>
   <rect x="8" y="8" width="112" height="112" rx="24" fill="#18181b"/>
-  <g stroke-width="8" stroke-linecap="round" fill="none">
-    <path d="M36 92 L84 44" stroke="#0090ff"/>
-    <path d="M70 44 H84 V58" stroke="#0090ff"/>
-    <path d="M28 76 L60 44" stroke="#8e4ec6"/>
-    <path d="M46 44 H60 V58" stroke="#8e4ec6"/>
-    <path d="M52 100 L92 60" stroke="#30a46c"/>
-    <path d="M78 60 H92 V74" stroke="#30a46c"/>
+  <g clip-path="url(#tile)" fill="none" stroke-width="9" stroke-linecap="butt" stroke-linejoin="miter">
+    <circle cx="8" cy="120" r="48" fill="#ede6d6" stroke="none"/>
+    <path d="M43.75 72.25 H57.75 V86.25" stroke="#ff3d2e"/>
+    <path d="M48.75 59.25 H70.75 V81.25" stroke="#ffc400"/>
+    <path d="M53.75 46.25 H83.75 V76.25" stroke="#00d2ff"/>
   </g>
 </svg>
