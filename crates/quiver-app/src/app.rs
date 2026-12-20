@@ -5,20 +5,18 @@
 use std::rc::Rc;
 
 use freya::prelude::*;
-use quiver_core::{LaunchSettings, TabSet};
+use quiver_core::TabSet;
 use quiver_launch::{CAPTURE_BROWSERS, Window};
 use uuid::Uuid;
 
-use crate::about::AboutPanel;
-use crate::backend::{Backend, CaptureError, SyncState};
-use crate::browsers::BrowsersPanel;
+use crate::backend::{Backend, CaptureError};
 use crate::desktop;
 use crate::editor::Editor;
 use crate::icons::{self, Icon};
 use crate::layout::{GAP, GAP_LARGE, GAP_SMALL, PAGE_PADDING, PANEL_PADDING};
 use crate::palette;
+use crate::settings::{Section, SectionKind, SettingsPage};
 use crate::shortcuts::{self, Shortcut};
-use crate::sync::SyncPanel;
 use crate::sync_indicator::SyncIndicator;
 use crate::theme::quiver_theme;
 
@@ -42,10 +40,7 @@ enum Pane {
     /// Capture found no browser it can read: the default browser, if any.
     NoBrowser(Option<String>),
     Set(Uuid),
-    Sync(SyncState),
-    /// The supported browsers and the launch settings, as saved.
-    Browsers(LaunchSettings),
-    About,
+    Settings(Section),
 }
 
 /// Result of the last action, shown above the main pane until dismissed.
@@ -76,7 +71,7 @@ impl App for QuiverApp {
         use_provide_context(|| self.backend.clone());
         let mut sets = use_state(|| self.sets.clone());
         let mut pane = use_state(|| Pane::Empty);
-        // Looked up again whenever the Browsers screen opens.
+        // Looked up again whenever Settings → Browsers opens.
         let mut installed = use_state(|| self.backend.browsers());
         let mut status = use_state(|| None::<Status>);
         let mut filter = use_state(String::new);
@@ -216,10 +211,7 @@ impl App for QuiverApp {
                     if search.is_focused() {
                         filter.set(String::new());
                     }
-                    if matches!(
-                        *pane.peek(),
-                        Pane::Picking(_) | Pane::Sync(_) | Pane::Browsers(_) | Pane::About
-                    ) {
+                    if matches!(*pane.peek(), Pane::Picking(_) | Pane::Settings(_)) {
                         pane.set(Pane::Empty);
                     }
                     return;
@@ -231,30 +223,33 @@ impl App for QuiverApp {
                 }
             }
         };
-        let mut on_sync = {
+        // Opens Settings on a section, read afresh. A section that cannot
+        // be read leaves the pane as it was and says why.
+        let open_settings = {
             let backend = self.backend.clone();
-            move |()| match backend.sync_state() {
-                Ok(state) => {
-                    status.set(None);
-                    pane.set(Pane::Sync(state));
+            EventHandler::new(move |kind: SectionKind| {
+                let section = match kind {
+                    SectionKind::Sync => backend
+                        .sync_state()
+                        .map(Section::Sync)
+                        .map_err(|e| format!("Could not read sync settings: {e}")),
+                    SectionKind::Browsers => backend
+                        .launch_settings()
+                        .map(Section::Browsers)
+                        .map_err(|e| format!("Could not read the browser settings: {e}")),
+                    SectionKind::About => Ok(Section::About),
+                };
+                match section {
+                    Ok(section) => {
+                        if kind == SectionKind::Browsers {
+                            installed.set(backend.browsers());
+                        }
+                        status.set(None);
+                        pane.set(Pane::Settings(section));
+                    }
+                    Err(e) => status.set(Some(Status::Error(e))),
                 }
-                Err(e) => status.set(Some(Status::Error(format!(
-                    "Could not read sync settings: {e}"
-                )))),
-            }
-        };
-        let on_browsers = {
-            let backend = self.backend.clone();
-            move |_: Event<PressEventData>| match backend.launch_settings() {
-                Ok(settings) => {
-                    status.set(None);
-                    installed.set(backend.browsers());
-                    pane.set(Pane::Browsers(settings));
-                }
-                Err(e) => status.set(Some(Status::Error(format!(
-                    "Could not read the browser settings: {e}"
-                )))),
-            }
+            })
         };
         // The editor saves every change itself and says how it went, so a
         // save leaves the status line alone.
@@ -426,19 +421,13 @@ impl App for QuiverApp {
                         .text("Reading the browser windows…"),
                 )
                 .into_element(),
-            (Pane::Sync(state), _) => {
-                SyncPanel::new(state, EventHandler::new(move |()| pane.set(Pane::Empty)))
-                    .into_element()
-            }
-            (Pane::Browsers(settings), _) => BrowsersPanel::new(
-                settings,
+            (Pane::Settings(section), _) => SettingsPage::new(
+                section,
                 installed.read().clone(),
+                open_settings.clone(),
                 EventHandler::new(move |()| pane.set(Pane::Empty)),
             )
             .into_element(),
-            (Pane::About, _) => {
-                AboutPanel::new(EventHandler::new(move |()| pane.set(Pane::Empty))).into_element()
-            }
             (Pane::Set(_), Some(set)) => Editor::new(set.clone(), on_save, on_open, on_delete)
                 .installed(installed.read().clone())
                 .key(set.id)
@@ -595,41 +584,17 @@ impl App for QuiverApp {
                     )
                     .child(set_list)
                     .child(SyncIndicator::new(EventHandler::new({
-                        let mut on_sync = on_sync.clone();
-                        move |()| on_sync(())
+                        let open_settings = open_settings.clone();
+                        move |()| open_settings.call(SectionKind::Sync)
                     })))
                     .child(
-                        rect()
-                            .width(Size::fill())
-                            .horizontal()
-                            .content(Content::Flex)
-                            .spacing(GAP_SMALL)
-                            // Compact, so all three fit the sidebar's width.
-                            .child(
-                                Button::new()
-                                    .flat()
-                                    .compact()
-                                    .width(Size::flex(1.))
-                                    .on_press(move |_: Event<PressEventData>| on_sync(()))
-                                    .child("Sync"),
-                            )
-                            .child(
-                                Button::new()
-                                    .flat()
-                                    .compact()
-                                    .on_press(on_browsers)
-                                    .child("Browsers"),
-                            )
-                            .child(
-                                Button::new()
-                                    .flat()
-                                    .compact()
-                                    .on_press(move |_: Event<PressEventData>| {
-                                        status.set(None);
-                                        pane.set(Pane::About);
-                                    })
-                                    .child("About"),
-                            ),
+                        Button::new()
+                            .flat()
+                            .expanded()
+                            .on_press(move |_: Event<PressEventData>| {
+                                open_settings.call(SectionKind::Sync)
+                            })
+                            .child("Settings"),
                     ),
             )
             .child(
@@ -757,6 +722,7 @@ mod tests {
     use quiver_sync::{PeerStatus, SyncActivity};
 
     use super::*;
+    use crate::backend::SyncState;
     use std::future::Future;
     use std::pin::Pin;
 
@@ -1458,7 +1424,7 @@ mod tests {
     fn the_browsers_pane_lists_which_supported_browsers_are_installed() {
         let (mut runner, _) = launch_with(with_browsers(&[BrowserKind::Zen, BrowserKind::Brave]));
 
-        click(&mut runner, "Browsers");
+        open_settings(&mut runner, "Browsers");
 
         let shown = texts(&runner);
         let pos = |text: &str| {
@@ -1481,7 +1447,7 @@ mod tests {
     fn the_browsers_pane_says_when_none_is_installed() {
         let (mut runner, _) = launch_with(with_browsers(&[]));
 
-        click(&mut runner, "Browsers");
+        open_settings(&mut runner, "Browsers");
 
         assert!(has_text(&runner, NO_BROWSER));
     }
@@ -1489,7 +1455,7 @@ mod tests {
     #[test]
     fn the_xdg_open_switch_is_off_and_saves_when_turned_on() {
         let (mut runner, backend) = launch();
-        click(&mut runner, "Browsers");
+        open_settings(&mut runner, "Browsers");
         let (on, at) = the_switch(&runner);
         assert!(!on);
 
@@ -1511,7 +1477,7 @@ mod tests {
         backend.launch.borrow_mut().xdg_open_fallback = true;
         let (mut runner, _) = launch_with(backend);
 
-        click(&mut runner, "Browsers");
+        open_settings(&mut runner, "Browsers");
 
         assert!(the_switch(&runner).0);
     }
@@ -1523,7 +1489,7 @@ mod tests {
             ..FakeBackend::default()
         });
 
-        click(&mut runner, "Browsers");
+        open_settings(&mut runner, "Browsers");
 
         assert!(has_text(
             &runner,
@@ -1534,7 +1500,7 @@ mod tests {
     #[test]
     fn esc_closes_the_browsers_pane() {
         let (mut runner, _) = launch();
-        click(&mut runner, "Browsers");
+        open_settings(&mut runner, "Browsers");
         assert!(has_text(&runner, "Not installed") || has_text(&runner, "Installed"));
 
         runner.press_key(Key::Named(NamedKey::Escape));
@@ -2063,7 +2029,7 @@ mod tests {
 
     fn launch_sync(backend: FakeBackend) -> (TestingRunner, Rc<FakeBackend>) {
         let (mut runner, backend) = launch_with(backend);
-        click(&mut runner, "Sync");
+        open_settings(&mut runner, "Sync");
         (runner, backend)
     }
 
@@ -2206,6 +2172,7 @@ mod tests {
             &runner,
             "Sync is off. Quiver makes no network connections."
         ));
+        assert!(has_text(&runner, "About"), "on the Settings page");
     }
 
     const RELAY_FIELD: &str = "https://relay.example.com";
@@ -2832,12 +2799,12 @@ mod tests {
     }
 
     #[test]
-    fn sync_settings_stay_at_the_bottom_with_no_sets() {
+    fn settings_stay_at_the_bottom_with_no_sets() {
         let (runner, _) = launch_sets(FakeBackend::default(), vec![]);
 
-        let (_, y) = input_or_label(&runner, "Sync");
+        let (_, y) = input_or_label(&runner, "Settings");
 
-        assert!(y > 700., "Sync at y = {y}");
+        assert!(y > 700., "Settings at y = {y}");
     }
 
     #[test]
@@ -3036,7 +3003,7 @@ mod tests {
     #[test]
     fn sync_settings_can_be_closed() {
         let (mut runner, _) = launch_sets(FakeBackend::default(), Vec::new());
-        click(&mut runner, "Sync");
+        open_settings(&mut runner, "Sync");
         assert!(has_text(&runner, "Sync with my other devices"));
 
         click(&mut runner, "Close");
@@ -3074,7 +3041,7 @@ mod tests {
     fn about_shows_the_version_and_license() {
         let (mut runner, _) = launch();
 
-        click(&mut runner, "About");
+        open_settings(&mut runner, "About");
 
         assert!(has_text(
             &runner,
@@ -3087,7 +3054,7 @@ mod tests {
     #[test]
     fn about_opens_the_website() {
         let (mut runner, backend) = launch();
-        click(&mut runner, "About");
+        open_settings(&mut runner, "About");
 
         click(&mut runner, "quiver.pinya.dev");
 
@@ -3097,7 +3064,7 @@ mod tests {
     #[test]
     fn about_shows_where_the_data_is_kept() {
         let (mut runner, backend) = launch();
-        click(&mut runner, "About");
+        open_settings(&mut runner, "About");
         assert!(has_text(&runner, DATA_DIR));
 
         click(&mut runner, "Copy path");
@@ -3113,7 +3080,7 @@ mod tests {
             open_external_error: Some("no xdg-open".into()),
             ..FakeBackend::default()
         });
-        click(&mut runner, "About");
+        open_settings(&mut runner, "About");
 
         click(&mut runner, "quiver.pinya.dev");
 
@@ -3123,7 +3090,7 @@ mod tests {
     #[test]
     fn about_can_be_closed() {
         let (mut runner, _) = launch_sets(FakeBackend::default(), Vec::new());
-        click(&mut runner, "About");
+        open_settings(&mut runner, "About");
         assert!(has_text(&runner, "GPL-3.0-or-later"));
 
         click(&mut runner, "Close");
@@ -3135,24 +3102,79 @@ mod tests {
     #[test]
     fn escape_closes_about() {
         let (mut runner, _) = launch();
-        click(&mut runner, "About");
+        open_settings(&mut runner, "About");
 
         press_escape(&mut runner);
 
         assert!(!has_text(&runner, "GPL-3.0-or-later"));
     }
 
+    /// Opens Settings from the sidebar, then the `section` named.
+    fn open_settings(runner: &mut TestingRunner, section: &str) {
+        click(runner, "Settings");
+        if section != "Sync" {
+            click(runner, section);
+        }
+    }
+
     #[test]
-    fn sync_browsers_and_about_share_the_bottom_row() {
+    fn one_settings_button_replaces_sync_browsers_and_about() {
         let (runner, _) = launch();
 
-        let (ax, ay) = input_or_label(&runner, "About");
+        let (_, y) = input_or_label(&runner, "Settings");
+
+        assert!(y > 700., "at the bottom: {y}");
+        for gone in ["Sync", "Browsers", "About"] {
+            assert!(!has_text(&runner, gone), "no {gone:?} button");
+        }
+    }
+
+    #[test]
+    fn settings_opens_on_the_sync_section() {
+        let (mut runner, _) = launch();
+
+        click(&mut runner, "Settings");
+
+        assert!(has_text(&runner, "Sync with my other devices"));
         let (sx, sy) = input_or_label(&runner, "Sync");
         let (bx, by) = input_or_label(&runner, "Browsers");
-
-        assert!((ay - sy).abs() < 1., "same row: {ay} vs {sy}");
-        assert!((by - sy).abs() < 1., "same row: {by} vs {sy}");
+        let (ax, ay) = input_or_label(&runner, "About");
+        assert!((sy - by).abs() < 1. && (by - ay).abs() < 1., "one row");
         assert!(sx < bx && bx < ax, "Sync, Browsers, About");
-        assert!(ay > 700., "at the bottom: {ay}");
+    }
+
+    #[test]
+    fn settings_switches_between_sections() {
+        let (mut runner, _) = launch();
+        click(&mut runner, "Settings");
+
+        click(&mut runner, "Browsers");
+        assert!(has_text(&runner, "Open other browsers with xdg-open"));
+        assert!(!has_text(&runner, "Sync with my other devices"));
+
+        click(&mut runner, "About");
+        assert!(has_text(&runner, "GPL-3.0-or-later"));
+        assert!(!has_text(&runner, "Open other browsers with xdg-open"));
+
+        click(&mut runner, "Sync");
+        assert!(has_text(&runner, "Sync with my other devices"));
+        assert!(!has_text(&runner, "GPL-3.0-or-later"));
+    }
+
+    #[test]
+    fn a_section_that_cannot_load_keeps_the_current_one() {
+        let (mut runner, _) = launch_with(FakeBackend {
+            launch_error: Some("database is locked".into()),
+            ..FakeBackend::default()
+        });
+        click(&mut runner, "Settings");
+
+        click(&mut runner, "Browsers");
+
+        assert!(has_text(&runner, "Sync with my other devices"));
+        assert!(has_text(
+            &runner,
+            "Could not read the browser settings: database is locked"
+        ));
     }
 }

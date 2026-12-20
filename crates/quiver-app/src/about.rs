@@ -1,4 +1,4 @@
-//! About: the version, the license, the website and where Quiver keeps
+//! Settings → About: the version, the license, the website and where Quiver keeps
 //! its data.
 
 use std::rc::Rc;
@@ -21,17 +21,18 @@ const LOGO_SIZE: f32 = 64.;
 
 #[derive(PartialEq)]
 pub struct AboutPanel {
-    on_close: EventHandler<()>,
     key: DiffKey,
 }
 
 impl AboutPanel {
-    /// `on_close` runs when the Close button is pressed.
-    pub fn new(on_close: EventHandler<()>) -> Self {
-        Self {
-            on_close,
-            key: DiffKey::None,
-        }
+    pub fn new() -> Self {
+        Self { key: DiffKey::None }
+    }
+}
+
+impl Default for AboutPanel {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -97,25 +98,6 @@ impl Component for AboutPanel {
             .width(Size::fill())
             .padding(PAGE_PADDING)
             .spacing(GAP_SECTION)
-            .child(
-                rect()
-                    .width(Size::fill())
-                    .horizontal()
-                    .content(Content::Flex)
-                    .cross_align(Alignment::Center)
-                    .child(label().width(Size::flex(1.)).title().text("About"))
-                    .child(
-                        TooltipContainer::new(Tooltip::new_text("Esc")).child(
-                            Button::new()
-                                .flat()
-                                .on_press({
-                                    let on_close = self.on_close.clone();
-                                    move |_: Event<PressEventData>| on_close.call(())
-                                })
-                                .child("Close"),
-                        ),
-                    ),
-            )
             .child(
                 rect()
                     .horizontal()

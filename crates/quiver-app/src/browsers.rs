@@ -1,4 +1,4 @@
-//! Browsers: which browsers Quiver supports and which are installed, and
+//! Settings → Browsers: which browsers Quiver supports and which are installed, and
 //! what happens to a set whose browser Quiver does not support.
 
 use std::rc::Rc;
@@ -28,22 +28,15 @@ pub fn name(kind: &BrowserKind) -> String {
 pub struct BrowsersPanel {
     settings: LaunchSettings,
     installed: Vec<BrowserKind>,
-    on_close: EventHandler<()>,
     key: DiffKey,
 }
 
 impl BrowsersPanel {
-    /// `settings` as saved and the supported browsers `installed`;
-    /// `on_close` runs when the Close button is pressed.
-    pub fn new(
-        settings: LaunchSettings,
-        installed: Vec<BrowserKind>,
-        on_close: EventHandler<()>,
-    ) -> Self {
+    /// `settings` as saved and the supported browsers `installed`.
+    pub fn new(settings: LaunchSettings, installed: Vec<BrowserKind>) -> Self {
         Self {
             settings,
             installed,
-            on_close,
             key: DiffKey::None,
         }
     }
@@ -105,25 +98,6 @@ impl Component for BrowsersPanel {
             .width(Size::fill())
             .padding(PAGE_PADDING)
             .spacing(GAP_SECTION)
-            .child(
-                rect()
-                    .width(Size::fill())
-                    .horizontal()
-                    .content(Content::Flex)
-                    .cross_align(Alignment::Center)
-                    .child(label().width(Size::flex(1.)).title().text("Browsers"))
-                    .child(
-                        TooltipContainer::new(Tooltip::new_text("Esc")).child(
-                            Button::new()
-                                .flat()
-                                .on_press({
-                                    let on_close = self.on_close.clone();
-                                    move |_: Event<PressEventData>| on_close.call(())
-                                })
-                                .child("Close"),
-                        ),
-                    ),
-            )
             .child(
                 rect()
                     .width(Size::fill())

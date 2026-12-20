@@ -11,6 +11,7 @@ mod editor;
 mod icons;
 mod layout;
 mod palette;
+mod settings;
 mod shortcuts;
 mod sync;
 mod sync_indicator;
