@@ -14,6 +14,7 @@ use crate::desktop;
 use crate::editor::Editor;
 use crate::palette;
 use crate::sync::SyncPanel;
+use crate::sync_indicator::SyncIndicator;
 use crate::theme::quiver_theme;
 
 /// One sidebar row: what the list shows of a set.
@@ -168,9 +169,9 @@ impl App for QuiverApp {
             }
         };
         let on_cancel_capture = move |_: Event<PressEventData>| pane.set(Pane::Empty);
-        let on_sync = {
+        let mut on_sync = {
             let backend = self.backend.clone();
-            move |_: Event<PressEventData>| match backend.sync_state() {
+            move |()| match backend.sync_state() {
                 Ok(state) => {
                     status.set(None);
                     pane.set(Pane::Sync(state));
@@ -405,11 +406,15 @@ impl App for QuiverApp {
                             .spacing(4.)
                             .children(rows),
                     )
+                    .child(SyncIndicator::new(EventHandler::new({
+                        let mut on_sync = on_sync.clone();
+                        move |()| on_sync(())
+                    })))
                     .child(
                         Button::new()
                             .flat()
                             .expanded()
-                            .on_press(on_sync)
+                            .on_press(move |_: Event<PressEventData>| on_sync(()))
                             .child("Sync settings"),
                     ),
             )
@@ -463,7 +468,7 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use quiver_sync::PeerStatus;
+    use quiver_sync::{PeerStatus, SyncActivity};
 
     use super::*;
     use std::future::Future;
@@ -494,6 +499,7 @@ mod tests {
         /// The paired devices.
         devices: RefCell<Vec<Device>>,
         statuses: tokio::sync::watch::Sender<HashMap<String, PeerStatus>>,
+        activity: tokio::sync::watch::Sender<SyncActivity>,
         /// What `invite` resolves to.
         ticket: Result<String, String>,
         /// Tickets redeemed, in order.
@@ -552,6 +558,7 @@ mod tests {
                 relay_result: Ok(Duration::from_millis(120)),
                 devices: RefCell::default(),
                 statuses: tokio::sync::watch::Sender::new(HashMap::new()),
+                activity: tokio::sync::watch::Sender::new(SyncActivity::Off),
                 ticket: Ok(TICKET.into()),
                 joined: RefCell::default(),
                 join_result: Ok(device("ffff0000", Some("Laptop"), PeerStatus::default())),
@@ -647,6 +654,10 @@ mod tests {
 
         fn device_statuses(&self) -> DeviceStatuses {
             self.statuses.subscribe()
+        }
+
+        fn sync_activity(&self) -> tokio::sync::watch::Receiver<SyncActivity> {
+            self.activity.subscribe()
         }
 
         fn invite(&self) -> PairFuture {
@@ -1272,6 +1283,120 @@ mod tests {
         assert!(!on);
         runner.click_cursor(at);
         runner.poll_n(Duration::from_millis(1), 3);
+    }
+
+    /// A backend whose sync is on, with one device in `status`.
+    fn syncing_with(activity: SyncActivity, status: PeerStatus) -> FakeBackend {
+        let backend = FakeBackend::default();
+        backend.activity.send_replace(activity);
+        backend
+            .statuses
+            .send_replace(HashMap::from([("ffff0000".to_owned(), status)]));
+        backend
+    }
+
+    fn synced_now() -> PeerStatus {
+        PeerStatus {
+            last_sync: Some(chrono::Utc::now()),
+            error: None,
+        }
+    }
+
+    /// Whether `text` shows in the sidebar.
+    fn in_sidebar(runner: &TestingRunner, text: &str) -> bool {
+        runner
+            .find_many(|node, element| {
+                let label = Label::try_downcast(element)?;
+                (label.text == text && node.layout().area.max_x() <= 260.).then_some(())
+            })
+            .len()
+            == 1
+    }
+
+    #[test]
+    fn the_sync_indicator_is_hidden_while_sync_is_off() {
+        let (runner, _) = launch_with(syncing_with(SyncActivity::Off, synced_now()));
+
+        assert!(!in_sidebar(&runner, "Synced just now"));
+        assert!(!in_sidebar(&runner, "Syncing…"));
+    }
+
+    #[test]
+    fn the_sync_indicator_follows_each_sync() {
+        let (mut runner, backend) = launch_with(syncing_with(SyncActivity::Idle, synced_now()));
+        assert!(in_sidebar(&runner, "Synced just now"));
+
+        backend.activity.send_replace(SyncActivity::Syncing);
+        runner.poll_n(Duration::from_millis(1), 3);
+        assert!(in_sidebar(&runner, "Syncing…"));
+        assert!(!in_sidebar(&runner, "Synced just now"));
+
+        backend.activity.send_replace(SyncActivity::Idle);
+        runner.poll_n(Duration::from_millis(1), 3);
+        assert!(in_sidebar(&runner, "Synced just now"));
+
+        backend.activity.send_replace(SyncActivity::Off);
+        runner.poll_n(Duration::from_millis(1), 3);
+        assert!(!in_sidebar(&runner, "Synced just now"), "turned off");
+    }
+
+    #[test]
+    fn the_sync_indicator_says_when_nothing_synced_yet() {
+        let backend = FakeBackend::default();
+        backend.activity.send_replace(SyncActivity::Idle);
+
+        let (runner, _) = launch_with(backend);
+
+        assert!(in_sidebar(&runner, "Not synced yet"));
+    }
+
+    #[test]
+    fn the_sync_indicator_tells_why_a_sync_failed() {
+        let failed = PeerStatus {
+            error: Some("offline or out of reach".into()),
+            ..synced_now()
+        };
+        let (mut runner, backend) = launch_with(syncing_with(SyncActivity::Idle, failed));
+        assert!(in_sidebar(
+            &runner,
+            "Could not sync: offline or out of reach"
+        ));
+
+        backend
+            .activity
+            .send_replace(SyncActivity::Failed("no keyring".into()));
+        runner.poll_n(Duration::from_millis(1), 3);
+        assert!(in_sidebar(&runner, "Could not sync: no keyring"));
+    }
+
+    #[test]
+    fn the_sync_indicator_shows_the_latest_sync_of_all_devices() {
+        let backend = FakeBackend::default();
+        backend.activity.send_replace(SyncActivity::Idle);
+        let old = PeerStatus {
+            last_sync: Some(chrono::Utc::now() - chrono::Duration::hours(3)),
+            error: None,
+        };
+        backend.statuses.send_replace(HashMap::from([
+            ("aaaa".to_owned(), old),
+            ("bbbb".to_owned(), synced_now()),
+        ]));
+
+        let (runner, _) = launch_with(backend);
+
+        assert!(in_sidebar(&runner, "Synced just now"));
+    }
+
+    #[test]
+    fn clicking_the_sync_indicator_opens_sync_settings() {
+        let (mut runner, _) = launch_with(syncing_with(SyncActivity::Idle, synced_now()));
+
+        click(&mut runner, "Synced just now");
+
+        assert!(has_text(
+            &runner,
+            "Sync is off. Quiver makes no network connections."
+        ));
     }
 
     const RELAY_FIELD: &str = "https://relay.example.com";

@@ -141,3 +141,22 @@ async fn no_peers_means_nothing_to_do() {
 
     a.sync.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_counts_as_running_until_it_ends() {
+    let (_relay, url) = relay_server().await;
+    let a = device(&url).await;
+    let b = device(&url).await;
+    trust(&a, &b).await;
+    trust(&b, &a).await;
+    let mut syncing = a.sync.syncing();
+    syncing.borrow_and_update();
+
+    timeout(WAIT, a.sync.sync_now()).await.unwrap();
+
+    assert!(syncing.has_changed().unwrap(), "the sync was counted");
+    assert_eq!(*syncing.borrow(), 0, "and it is over");
+
+    a.sync.shutdown().await;
+    b.sync.shutdown().await;
+}
