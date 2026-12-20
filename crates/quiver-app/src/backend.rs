@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use quiver_core::{LaunchTarget, NewTabSet, Store, SyncSettings, TabEntry, TabSet};
+use quiver_core::{BrowserKind, LaunchTarget, NewTabSet, Store, SyncSettings, TabEntry, TabSet};
 use quiver_launch::{Environment, Window};
 use quiver_sync::{KeyringTokens, PairTicket, PeerStatus, SyncActivity, SyncHost, TokenError};
 use tokio::runtime::Handle;
@@ -16,7 +16,30 @@ use uuid::Uuid;
 
 pub type OpenFuture = Pin<Box<dyn Future<Output = Result<String, String>>>>;
 /// Resolves to the browser windows that are open.
-pub type CaptureFuture = Pin<Box<dyn Future<Output = Result<Vec<Window>, String>>>>;
+pub type CaptureFuture = Pin<Box<dyn Future<Output = Result<Vec<Window>, CaptureError>>>>;
+
+/// Why the open windows could not be read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CaptureError {
+    /// The default browser is not one capture can read; `None` when there
+    /// is no default browser.
+    Unsupported {
+        browser: Option<String>,
+    },
+    Failed(String),
+}
+
+impl std::fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported {
+                browser: Some(browser),
+            } => write!(f, "capturing tabs from {browser} is not supported"),
+            Self::Unsupported { browser: None } => f.write_str("no default browser found"),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
 /// Resolves to how long the relay took to accept us.
 pub type RelayFuture = Pin<Box<dyn Future<Output = Result<Duration, String>>>>;
 /// Resolves to a pairing ticket, or to the name of the device just paired.
@@ -188,9 +211,20 @@ impl Backend for StoreBackend {
         let env = self.env.clone();
         // Reading a large session file takes a moment; keep it off the UI thread.
         let task = self.runtime.spawn_blocking(move || {
-            quiver_launch::capture(&env, &LaunchTarget::default()).map_err(|e| e.to_string())
+            quiver_launch::capture(&env, &LaunchTarget::default()).map_err(|e| match e {
+                // `resolve` names a missing default browser "unknown".
+                quiver_launch::Error::CaptureUnsupported(BrowserKind::Other(name)) => {
+                    CaptureError::Unsupported {
+                        browser: (name != "unknown").then_some(name),
+                    }
+                }
+                e => CaptureError::Failed(e.to_string()),
+            })
         });
-        Box::pin(async move { task.await.map_err(|e| format!("capture crashed: {e}"))? })
+        Box::pin(async move {
+            task.await
+                .map_err(|e| CaptureError::Failed(format!("capture crashed: {e}")))?
+        })
     }
 
     fn delete(&self, id: Uuid) -> Result<(), String> {
@@ -435,7 +469,11 @@ mod tests {
             .unwrap();
         let backend = backend(&runtime);
 
-        assert!(runtime.block_on(backend.capture()).is_err());
+        // The test environment has no default browser.
+        assert_eq!(
+            runtime.block_on(backend.capture()).unwrap_err(),
+            CaptureError::Unsupported { browser: None }
+        );
     }
 
     #[test]
