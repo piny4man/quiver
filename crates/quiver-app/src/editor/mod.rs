@@ -8,6 +8,7 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 use freya::prelude::*;
 use quiver_core::{BrowserKind, TabSet};
 
+use crate::browsers::{self, NO_BROWSER};
 use crate::icons::{Icon, IconButton};
 use crate::layout::{GAP, GAP_SECTION, GAP_SMALL, GAP_TIGHT, LABEL_WIDTH, PAGE_PADDING, field_row};
 use crate::palette::{self, SWATCHES};
@@ -65,19 +66,14 @@ impl Autosave {
 /// Saves a set and says whether it worked.
 pub type OnSave = Callback<TabSet, Result<(), String>>;
 
-/// Browsers offered as a default and in "Open in…".
-const BROWSERS: [(&str, BrowserKind); 3] = [
-    ("Brave", BrowserKind::Brave),
-    ("Zen", BrowserKind::Zen),
-    ("Firefox", BrowserKind::Firefox),
-];
-
 #[derive(PartialEq)]
 pub struct Editor {
     set: TabSet,
     on_save: OnSave,
     on_open: EventHandler<TabSet>,
     on_delete: EventHandler<TabSet>,
+    /// The supported browsers installed, offered as a default and in "Open in…".
+    installed: Vec<BrowserKind>,
     key: DiffKey,
 }
 
@@ -96,8 +92,15 @@ impl Editor {
             on_save: on_save.into(),
             on_open: on_open.into(),
             on_delete: on_delete.into(),
+            installed: Vec::new(),
             key: DiffKey::None,
         }
+    }
+
+    /// The supported browsers installed on this machine. None by default.
+    pub fn installed(mut self, installed: Vec<BrowserKind>) -> Self {
+        self.installed = installed;
+        self
     }
 }
 
@@ -324,12 +327,28 @@ impl Component for Editor {
                 .child(*label)
         });
 
-        let default_browsers = std::iter::once(("System default", None))
+        // A pinned browser that is not offered still shows, selected, so the
+        // set says where it would open.
+        let missing = browser
+            .as_ref()
+            .filter(|kind| !self.installed.contains(kind))
+            .cloned();
+        let default_browsers = std::iter::once(("System default".to_owned(), None))
             .chain(
-                BROWSERS
+                self.installed
                     .iter()
-                    .map(|(label, kind)| (*label, Some(kind.clone()))),
+                    .map(|kind| (browsers::name(kind), Some(kind.clone()))),
             )
+            .chain(missing.iter().map(|kind| {
+                let why = match kind {
+                    BrowserKind::Other(_) => "not supported",
+                    _ => "not installed",
+                };
+                (
+                    format!("{} ({why})", browsers::name(kind)),
+                    Some(kind.clone()),
+                )
+            }))
             .map(|(label, kind)| {
                 let selected = browser == kind;
                 let on_pick = {
@@ -337,13 +356,27 @@ impl Component for Editor {
                     move |_: Event<PressEventData>| draft.write().browser = kind.clone()
                 };
                 Chip::new()
-                    .key(label)
+                    .key(label.clone())
                     .selected(selected)
                     .on_press(on_pick)
                     .child(label)
             });
+        let browser_note = if self.installed.is_empty() {
+            Some(NO_BROWSER.to_owned())
+        } else {
+            missing.clone().map(|kind| match kind {
+                BrowserKind::Other(other) => format!(
+                    "Quiver does not support {other}, so this set opens in {}.",
+                    browsers::name(&self.installed[0])
+                ),
+                kind => format!(
+                    "{} is not installed, so this set cannot open. Pick another browser.",
+                    browsers::name(&kind)
+                ),
+            })
+        };
 
-        let open_in = BROWSERS.iter().map(|(label, kind)| {
+        let open_in = self.installed.iter().map(|kind| {
             let on_open_in = {
                 let mut open_with = open_with.clone();
                 let kind = kind.clone();
@@ -353,9 +386,9 @@ impl Component for Editor {
                 }
             };
             MenuButton::new()
-                .key(*label)
+                .key(kind.to_string())
                 .on_press(on_open_in)
-                .child(*label)
+                .child(browsers::name(kind))
         });
         // The menu hangs from a zero-size anchor under its button, the way
         // Freya's Select places its list.
@@ -413,7 +446,8 @@ impl Component for Editor {
                     TooltipContainer::new(Tooltip::new_text(Shortcut::Open.hint()))
                         .child(Button::new().filled().on_press(on_open).child("Open")),
                 )
-                .child(open_in_menu)
+                // Nothing to pick from: the note under Browser says why.
+                .maybe_child((!self.installed.is_empty()).then_some(open_in_menu))
                 .child(
                     Button::new()
                         .compact()
@@ -463,6 +497,12 @@ impl Component for Editor {
                     .content(Content::wrap_spacing(GAP_SMALL))
                     .children(default_browsers),
             ))
+            .maybe_child(browser_note.map(|note| {
+                rect()
+                    .width(Size::fill())
+                    .padding((0., 0., 0., LABEL_WIDTH + GAP))
+                    .child(label().width(Size::fill()).color(colors.error).text(note))
+            }))
             .child(field_row(
                 "Profile",
                 colors.text_secondary,

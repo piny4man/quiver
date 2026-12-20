@@ -9,8 +9,8 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use quiver_core::{BrowserKind, DeviceId, LaunchTarget, TabEntry, TabSet};
-use quiver_launch::{DetectedBrowser, Environment, Error, WindowWait};
+use quiver_core::{BrowserKind, DeviceId, LaunchSettings, LaunchTarget, TabEntry, TabSet};
+use quiver_launch::{DetectedBrowser, Environment, Error, Launched, WindowWait};
 use tempfile::TempDir;
 use url::Url;
 
@@ -20,9 +20,21 @@ use url::Url;
 static EXEC_LOCK: RwLock<()> = RwLock::new(());
 
 fn launch(env: &Environment, set: &TabSet) -> Result<DetectedBrowser, Error> {
-    let _shared = EXEC_LOCK.read().unwrap_or_else(|e| e.into_inner());
-    quiver_launch::launch(env, set)
+    launch_with(env, set, LaunchSettings::default()).map(|launched| launched.browser)
 }
+
+fn launch_with(
+    env: &Environment,
+    set: &TabSet,
+    settings: LaunchSettings,
+) -> Result<Launched, Error> {
+    let _shared = EXEC_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    quiver_launch::launch(env, set, &settings)
+}
+
+const XDG_OPEN: LaunchSettings = LaunchSettings {
+    xdg_open_fallback: true,
+};
 
 const URLS: [&str; 3] = [
     "https://one.example/",
@@ -700,20 +712,186 @@ fn hyprland_focus_lost_mid_sequence_withholds_the_rest() {
     fx.assert_call_count(2);
 }
 
-#[test]
-fn unknown_default_browser_falls_back_to_xdg_open_per_url() {
-    let fx = Fixture::new();
+/// Vivaldi as the default browser: installed, but not one Quiver supports.
+fn vivaldi_default(fx: &Fixture) {
     fx.fake_bin("vivaldi");
     fx.fake_bin("xdg-open");
     fx.desktop("vivaldi-stable.desktop", "vivaldi %U");
     fx.set_default("vivaldi-stable.desktop");
+}
 
-    let used = launch(&fx.env, &default_target()).unwrap();
+fn vivaldi() -> BrowserKind {
+    BrowserKind::Other("vivaldi-stable".into())
+}
 
-    assert_eq!(used.kind, BrowserKind::Other("vivaldi-stable".into()));
+#[test]
+fn unknown_default_browser_uses_xdg_open_per_url_when_the_setting_is_on() {
+    let fx = Fixture::new();
+    vivaldi_default(&fx);
+
+    let launched = launch_with(&fx.env, &default_target(), XDG_OPEN).unwrap();
+
+    assert_eq!(launched.browser.kind, vivaldi());
+    assert_eq!(launched.instead_of, None);
     let calls: BTreeSet<_> = fx.calls(3).into_iter().collect();
     let expected: BTreeSet<_> = URLS.iter().map(|u| args(&["xdg-open", u])).collect();
     assert_eq!(calls, expected);
+}
+
+#[test]
+fn unknown_default_browser_opens_in_the_first_installed_supported_browser() {
+    let fx = Fixture::new();
+    vivaldi_default(&fx);
+    fx.fake_bin("brave");
+    fx.fake_bin("firefox");
+    fx.desktop("brave-browser.desktop", "brave %U");
+    fx.desktop("firefox.desktop", "firefox %u");
+
+    let launched = launch_with(&fx.env, &default_target(), LaunchSettings::default()).unwrap();
+
+    assert_eq!(launched.browser.kind, BrowserKind::Firefox);
+    assert_eq!(launched.instead_of, Some(vivaldi()));
+    let calls = fx.calls(3);
+    assert_eq!(calls[0], args(&["firefox", "--new-window", URLS[0]]));
+    assert!(calls.iter().all(|c| c[0] == "firefox"), "{calls:?}");
+}
+
+#[test]
+fn zen_comes_first_when_the_default_is_not_supported() {
+    let fx = Fixture::new();
+    vivaldi_default(&fx);
+    fx.fake_bin("brave");
+    fx.fake_bin("firefox");
+    fx.fake_bin("zen");
+    fx.desktop("brave-browser.desktop", "brave %U");
+    fx.desktop("firefox.desktop", "firefox %u");
+    fx.desktop("zen.desktop", "zen %u");
+
+    let launched = launch_with(&fx.env, &default_target(), LaunchSettings::default()).unwrap();
+
+    assert_eq!(launched.browser.kind, BrowserKind::Zen);
+    assert_eq!(fx.calls(1)[0][0], "zen");
+}
+
+#[test]
+fn a_set_pinned_to_an_unsupported_browser_opens_in_a_supported_one() {
+    let fx = Fixture::new();
+    vivaldi_default(&fx);
+    fx.fake_bin("brave");
+    fx.desktop("brave-browser.desktop", "brave %U");
+
+    let launched = launch_with(
+        &fx.env,
+        &set(LaunchTarget {
+            browser: Some(BrowserKind::Other("opera".into())),
+            profile: Some("Work".into()),
+        }),
+        LaunchSettings::default(),
+    )
+    .unwrap();
+
+    assert_eq!(launched.browser.kind, BrowserKind::Brave);
+    assert_eq!(
+        launched.instead_of,
+        Some(BrowserKind::Other("opera".into()))
+    );
+    // The profile belonged to the other browser.
+    assert_eq!(
+        fx.calls(1),
+        [args(&["brave", "--new-window", URLS[0], URLS[1], URLS[2]])]
+    );
+}
+
+#[test]
+fn no_supported_browser_installed_is_an_error() {
+    let fx = Fixture::new();
+    vivaldi_default(&fx);
+
+    let err = launch_with(&fx.env, &default_target(), LaunchSettings::default()).unwrap_err();
+
+    assert!(matches!(err, Error::NoSupportedBrowser), "{err:?}");
+    assert!(err.to_string().contains("Zen, Firefox or Brave"), "{err}");
+    fx.assert_no_calls();
+}
+
+#[test]
+fn a_supported_default_is_used_as_is() {
+    let fx = Fixture::new();
+    fx.fake_bin("brave");
+    fx.fake_bin("zen");
+    fx.desktop("brave-browser.desktop", "brave %U");
+    fx.desktop("zen.desktop", "zen %u");
+    fx.set_default("brave-browser.desktop");
+
+    let launched = launch_with(&fx.env, &default_target(), LaunchSettings::default()).unwrap();
+
+    assert_eq!(launched.browser.kind, BrowserKind::Brave);
+    assert_eq!(launched.instead_of, None);
+}
+
+// --- installed browsers ---
+
+fn kinds(browsers: &[DetectedBrowser]) -> Vec<BrowserKind> {
+    browsers.iter().map(|b| b.kind.clone()).collect()
+}
+
+#[test]
+fn installed_browsers_lists_the_supported_ones_zen_first() {
+    let fx = Fixture::new();
+    vivaldi_default(&fx);
+    fx.fake_bin("brave");
+    fx.fake_bin("zen");
+    fx.desktop("brave-browser.desktop", "brave %U");
+
+    let installed = quiver_launch::installed_browsers(&fx.env);
+
+    // Zen is on PATH only; Vivaldi is installed but not supported.
+    assert_eq!(kinds(&installed), [BrowserKind::Zen, BrowserKind::Brave]);
+    assert_eq!(installed[0].command, args(&["zen"]));
+}
+
+#[test]
+fn installed_browsers_finds_flatpaks_and_the_default_under_any_desktop_id() {
+    let fx = Fixture::new();
+    fx.fake_bin("flatpak");
+    fx.desktop(
+        "org.mozilla.firefox.desktop",
+        "flatpak run --branch=stable org.mozilla.firefox @@u %u @@",
+    );
+    // An id Quiver does not know, but its Exec names a Zen binary.
+    let zen = fx.fake_program(&fx.root().join("opt/zen/zen-bin"));
+    fx.desktop("zen-twilight.desktop", &format!("{} %u", zen.display()));
+    fx.set_default("zen-twilight.desktop");
+
+    let installed = quiver_launch::installed_browsers(&fx.env);
+
+    assert_eq!(kinds(&installed), [BrowserKind::Zen, BrowserKind::Firefox]);
+    assert_eq!(
+        installed[0].desktop_id.as_deref(),
+        Some("zen-twilight.desktop")
+    );
+    assert_eq!(installed[1].command[..2], args(&["flatpak", "run"]));
+}
+
+#[test]
+fn a_desktop_file_left_behind_by_an_uninstalled_browser_does_not_count() {
+    let fx = Fixture::new();
+    fx.fake_bin("brave");
+    fx.desktop("brave-browser.desktop", "brave %U");
+    fx.desktop("firefox.desktop", "firefox %u");
+    fx.desktop("zen.desktop", "/opt/zen/zen-bin %u");
+
+    let installed = quiver_launch::installed_browsers(&fx.env);
+
+    assert_eq!(kinds(&installed), [BrowserKind::Brave]);
+}
+
+#[test]
+fn installed_browsers_is_empty_without_a_supported_browser() {
+    let fx = Fixture::new();
+    vivaldi_default(&fx);
+
+    assert!(quiver_launch::installed_browsers(&fx.env).is_empty());
 }
 
 #[test]

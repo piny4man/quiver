@@ -179,3 +179,12 @@ pub struct SyncSettings {
     /// The user's own iroh relay. `None` means devices sync only on the same network.
     pub relay: Option<Url>,
 }
+
+/// Per-machine launch settings. Never synced: they live in the local `meta` table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LaunchSettings {
+    /// Off by default. When on, a set whose browser Quiver does not support
+    /// opens through `xdg-open`, one call per URL, instead of in the first
+    /// installed browser Quiver supports.
+    pub xdg_open_fallback: bool,
+}

@@ -117,7 +117,9 @@ impl Home {
             .env("XDG_CONFIG_DIRS", self.path("none"))
             .env("XDG_DATA_HOME", self.path("data"))
             .env("XDG_DATA_DIRS", self.path("none"))
-            .env("PATH", "/usr/bin:/bin")
+            // Only the fakes: a browser installed on this machine must not
+            // count, or be started.
+            .env("PATH", self.path("bin"))
             // No session bus, so no test can reach the real keyring.
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",
@@ -284,6 +286,46 @@ async fn open_rejects_an_unsupported_browser() {
 
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr(&out).contains("chrome"), "{}", stderr(&out));
+}
+
+#[tokio::test]
+async fn open_browser_flag_for_a_browser_that_is_not_installed_fails() {
+    let home = Home::new().await;
+
+    let out = home.quiver(&["open", "Operations", "--browser", "firefox"]);
+
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("firefox is not installed"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!home.log("brave").exists());
+    assert!(!home.log("zen").exists());
+}
+
+#[tokio::test]
+async fn open_with_an_unsupported_default_uses_the_first_installed_browser() {
+    let home = Home::new().await;
+    home.fake_browser("vivaldi", "vivaldi-stable.desktop");
+    fs::write(
+        home.path("config/mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/https=vivaldi-stable.desktop\n",
+    )
+    .unwrap();
+
+    let out = home.quiver(&["open", "Operations"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "opened \"Operations\" (2 tabs) in zen: vivaldi-stable is not supported"
+    );
+    assert_eq!(
+        wait_for_lines(&home.log("zen"), 1)[0],
+        format!("--new-window {}", URLS[1])
+    );
+    assert!(!home.log("vivaldi").exists());
 }
 
 #[tokio::test]

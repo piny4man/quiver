@@ -391,12 +391,19 @@ async fn open(store: &Store, name: &str, browser: Option<Browser>) -> Result<()>
         }
         set.target.browser = Some(browser);
     }
-    let used = quiver_launch::launch(&Environment::from_env(), &set).map_err(|e| e.to_string())?;
+    let settings = store.launch_settings().await.map_err(|e| e.to_string())?;
+    let launched = quiver_launch::launch(&Environment::from_env(), &set, &settings)
+        .map_err(|e| e.to_string())?;
+    let fallback = match &launched.instead_of {
+        Some(BrowserKind::Other(name)) => format!(": {name} is not supported"),
+        Some(kind) => format!(": {kind} is not supported"),
+        None => String::new(),
+    };
     println!(
-        "opened {:?} ({}) in {}",
+        "opened {:?} ({}) in {}{fallback}",
         set.name,
         tab_count(set.tabs.len()),
-        used.kind
+        launched.browser.kind
     );
     Ok(())
 }
