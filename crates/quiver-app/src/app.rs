@@ -9,6 +9,7 @@ use quiver_launch::Window;
 use uuid::Uuid;
 
 use crate::backend::{Backend, SyncState};
+use crate::desktop;
 use crate::editor::Editor;
 use crate::palette;
 use crate::sync::SyncPanel;
@@ -306,6 +307,13 @@ impl App for QuiverApp {
             (Pane::Set(_) | Pane::Empty, _) => rect()
                 .expanded()
                 .center()
+                .spacing(16.)
+                .child(
+                    SvgViewer::new(desktop::SVG)
+                        .width(Size::px(96.))
+                        .height(Size::px(96.))
+                        .a11y_alt("Quiver"),
+                )
                 .child(
                     label()
                         .color(colors.text_secondary)
@@ -738,6 +746,22 @@ mod tests {
             .last()
             .cloned()
             .expect("nothing saved")
+    }
+
+    /// The accessibility labels of the images on screen. An image is only
+    /// there once its picture has loaded.
+    fn image_labels(runner: &TestingRunner) -> Vec<String> {
+        runner.find_many(|_, element| {
+            let image = freya::elements::image::Image::try_downcast(element)?;
+            image.accessibility.builder.label().map(str::to_owned)
+        })
+    }
+
+    #[test]
+    fn the_empty_pane_shows_the_logo() {
+        let (runner, _) = launch();
+
+        assert_eq!(image_labels(&runner), ["Quiver"]);
     }
 
     #[test]
