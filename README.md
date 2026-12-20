@@ -133,25 +133,9 @@ bind = SUPER SHIFT, O, exec, quiver list --names | walker --dmenu | xargs -r -d 
 - [Docs index](docs/README.md)
 - [Changelog](CHANGELOG.md)
 
-## Development
+## Contributing
 
-Quiver is a Rust workspace. The desktop app uses [Freya](https://freyaui.dev). See [AGENTS.md](AGENTS.md) for the layout and the performance checks.
-
-```sh
-cargo run --release -p quiver --bin quiver-app   # the app, built for speed
-cargo test --workspace
-cargo bench-gui                                  # GUI timings with a 500-tab set
-```
-
-To see where render time goes in the app, add `--features hotpath`. The report prints when the window closes.
-
-### Releasing
-
-1. In [CHANGELOG.md](CHANGELOG.md), rename **Unreleased** to the new version and today's date.
-2. Set the same version in the root `Cargo.toml`.
-3. Merge, then push a version tag, for example `git tag v1.0.0 && git push origin v1.0.0`.
-
-The `Release` workflow builds both architectures with [dist](https://opensource.axo.dev/cargo-dist/), and publishes a GitHub Release with the tarballs, checksums, the installer, and the changelog section as release notes. After changing `dist-workspace.toml`, run `dist generate` to refresh `.github/workflows/release.yml`.
+To build Quiver, run the checks or cut a release, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

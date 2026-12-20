@@ -10,5 +10,6 @@ Start with the [README](../README.md): it covers install, the quick start and th
 
 ## For contributors
 
+- [Contributing](../CONTRIBUTING.md): build, checks, performance and releasing.
 - [Brand](brand.md): the logo, the palette and how the app uses it.
 - [Browser command-line notes](spikes/browser-cli.md): how each browser was tested, and why Quiver calls it the way it does.
