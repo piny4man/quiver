@@ -116,6 +116,8 @@ pub(crate) struct Shared {
     pub(crate) name: String,
     pub(crate) changes: watch::Sender<u64>,
     pub(crate) statuses: watch::Sender<HashMap<String, PeerStatus>>,
+    /// How many syncs with peers run right now, either side.
+    pub(crate) syncing: watch::Sender<usize>,
     pub(crate) invites: Mutex<Vec<Invite>>,
 }
 
@@ -140,6 +142,7 @@ impl SyncService {
             name: config.name,
             changes: watch::Sender::new(0),
             statuses: watch::Sender::new(HashMap::new()),
+            syncing: watch::Sender::new(0),
             invites: Mutex::new(Vec::new()),
         });
         let router = Router::builder(endpoint.clone())
@@ -221,6 +224,11 @@ impl SyncService {
         self.shared.statuses.subscribe()
     }
 
+    /// How many syncs with peers run right now, dialed or answered.
+    pub fn syncing(&self) -> watch::Receiver<usize> {
+        self.shared.syncing.subscribe()
+    }
+
     /// Stops accepting and dialing and closes the endpoint.
     pub async fn shutdown(self) {
         self.timer.abort();
@@ -252,6 +260,7 @@ async fn sync_all(endpoint: &Endpoint, shared: &Shared) -> Vec<PeerSync> {
     };
     let mut report = Vec::with_capacity(peers.len());
     for peer in peers {
+        let _running = shared.running();
         let result = tokio::time::timeout(PEER_TIMEOUT, dial(endpoint, shared, &peer))
             .await
             .unwrap_or(Err(SyncError::Timeout));
@@ -330,11 +339,26 @@ impl Shared {
         });
     }
 
+    /// Counts a sync as running until the guard drops, however it ends.
+    fn running(&self) -> Running<'_> {
+        self.syncing.send_modify(|count| *count += 1);
+        Running(&self.syncing)
+    }
+
     fn record(&self, exchanged: Exchanged) {
         if exchanged.applied > 0 {
             self.changes
                 .send_modify(|count| *count += exchanged.applied as u64);
         }
+    }
+}
+
+/// One sync counted in [`Shared::syncing`].
+struct Running<'a>(&'a watch::Sender<usize>);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
     }
 }
 
@@ -358,11 +382,13 @@ impl ProtocolHandler for Acceptor {
             return Ok(());
         }
         let (send, recv) = conn.accept_bi().await.map_err(AcceptError::from_err)?;
+        let running = shared.running();
         let exchanged = exchange(&shared.store, recv, send)
             .await
             .map_err(AcceptError::from_err)?;
         shared.record(exchanged);
         shared.synced(&remote, Ok(()));
+        drop(running);
         // The dialer closes once it has read our end; dropping first could cut it off.
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, conn.closed()).await;
         Ok(())

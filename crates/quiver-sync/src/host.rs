@@ -29,6 +29,19 @@ pub type LoadCredentials = Arc<dyn Fn() -> Result<Credentials, String> + Send + 
 /// How often a running service syncs with every peer, nudges aside.
 pub const DEFAULT_EVERY: Duration = Duration::from_secs(30);
 
+/// What the host is doing, for a sync indicator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncActivity {
+    /// Sync is off, or not started yet.
+    Off,
+    /// Sync is on and waits for the next round.
+    Idle,
+    /// A sync with at least one peer runs now.
+    Syncing,
+    /// Sync is on but could not start; the reason says why.
+    Failed(String),
+}
+
 #[derive(Clone)]
 pub struct SyncHost {
     inner: Arc<Inner>,
@@ -42,12 +55,14 @@ struct Inner {
     running: Mutex<Option<Running>>,
     changes: watch::Sender<u64>,
     statuses: watch::Sender<HashMap<String, PeerStatus>>,
+    activity: watch::Sender<SyncActivity>,
 }
 
 struct Running {
     service: SyncService,
     forward: JoinHandle<()>,
     forward_statuses: JoinHandle<()>,
+    forward_activity: JoinHandle<()>,
 }
 
 /// The answer to pairing while no service runs.
@@ -79,6 +94,7 @@ impl SyncHost {
                 running: Mutex::new(None),
                 changes: watch::Sender::new(0),
                 statuses: watch::Sender::new(HashMap::new()),
+                activity: watch::Sender::new(SyncActivity::Off),
             }),
         }
     }
@@ -90,6 +106,18 @@ impl SyncHost {
         if let Some(old) = running.take() {
             old.stop().await;
         }
+        self.inner.activity.send_replace(SyncActivity::Off);
+        let started = self.start(&mut running).await;
+        if let Err(e) = &started {
+            self.inner
+                .activity
+                .send_replace(SyncActivity::Failed(e.clone()));
+        }
+        started
+    }
+
+    /// Starts a service into `running` if sync is on.
+    async fn start(&self, running: &mut Option<Running>) -> Result<Option<EndpointId>, String> {
         let settings = self
             .inner
             .store
@@ -120,10 +148,15 @@ impl SyncHost {
             service.statuses(),
             self.inner.statuses.clone(),
         ));
+        let forward_activity = tokio::spawn(forward_activity(
+            service.syncing(),
+            self.inner.activity.clone(),
+        ));
         *running = Some(Running {
             service,
             forward,
             forward_statuses,
+            forward_activity,
         });
         Ok(Some(id))
     }
@@ -133,6 +166,7 @@ impl SyncHost {
         if let Some(old) = self.inner.running.lock().await.take() {
             old.stop().await;
         }
+        self.inner.activity.send_replace(SyncActivity::Off);
     }
 
     /// Asks the running service to sync soon, after a local change. While the
@@ -170,6 +204,11 @@ impl SyncHost {
         self.inner.statuses.subscribe()
     }
 
+    /// Whether sync is off, waiting, running or failed to start.
+    pub fn activity(&self) -> watch::Receiver<SyncActivity> {
+        self.inner.activity.subscribe()
+    }
+
     /// Counts the sets taken from peers, across restarts of the service.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.inner.changes.subscribe()
@@ -180,6 +219,7 @@ impl Running {
     async fn stop(self) {
         self.forward.abort();
         self.forward_statuses.abort();
+        self.forward_activity.abort();
         self.service.shutdown().await;
     }
 }
@@ -209,6 +249,25 @@ async fn forward_statuses(
                     changed = true;
                 }
             }
+            changed
+        });
+        if from.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Tells the host whether the running service is syncing now.
+async fn forward_activity(mut from: watch::Receiver<usize>, to: watch::Sender<SyncActivity>) {
+    loop {
+        let now = if *from.borrow_and_update() > 0 {
+            SyncActivity::Syncing
+        } else {
+            SyncActivity::Idle
+        };
+        to.send_if_modified(|activity| {
+            let changed = *activity != now;
+            *activity = now;
             changed
         });
         if from.changed().await.is_err() {

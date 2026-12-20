@@ -13,7 +13,7 @@ pub mod ticket;
 pub mod token;
 
 pub use exchange::{ALPN, ExchangeError, Exchanged, exchange};
-pub use host::{Credentials, DEFAULT_EVERY, LoadCredentials, SyncHost};
+pub use host::{Credentials, DEFAULT_EVERY, LoadCredentials, SyncActivity, SyncHost};
 pub use iroh::EndpointId;
 pub use key::EndpointKey;
 pub use pair::{INVITE_TTL, PAIR_ALPN, device_name};

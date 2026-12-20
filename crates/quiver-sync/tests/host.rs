@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use iroh::{EndpointId, SecretKey};
 use quiver_core::{NewTabSet, Peer, Store, SyncSettings};
-use quiver_sync::{Credentials, LoadCredentials, SyncHost};
+use quiver_sync::{Credentials, LoadCredentials, SyncActivity, SyncHost};
 use tokio::time::timeout;
 use url::Url;
 
@@ -90,6 +90,7 @@ async fn sync_off_starts_nothing() {
     let device = device().await;
 
     assert_eq!(device.host.apply().await, Ok(None));
+    assert_eq!(*device.host.activity().borrow(), SyncActivity::Off);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -176,6 +177,10 @@ async fn missing_credentials_are_reported() {
     let host = SyncHost::new(store, credentials, false, Duration::from_secs(3600));
 
     assert_eq!(host.apply().await, Err("no keyring".into()));
+    assert_eq!(
+        *host.activity().borrow(),
+        SyncActivity::Failed("no keyring".into())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -212,4 +217,39 @@ async fn hosts_pair_and_keep_statuses_across_a_restart() {
     b.host.apply().await.unwrap();
 
     assert!(b.host.statuses().borrow()[&a_id].last_sync.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activity_shows_a_running_sync_until_sync_is_off() {
+    let (_relay, url) = relay_server().await;
+    let a = device().await;
+    // B is paired but never online, so A keeps trying to reach it.
+    let b = device().await;
+    trust(&a, &b).await;
+    turn_on(&a, &url).await;
+    let mut activity = a.host.activity();
+
+    a.host.apply().await.unwrap();
+
+    timeout(WAIT, activity.wait_for(|now| *now == SyncActivity::Syncing))
+        .await
+        .expect("the sync never showed")
+        .unwrap();
+    a.host.stop().await;
+    assert_eq!(*a.host.activity().borrow(), SyncActivity::Off);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activity_is_idle_between_syncs() {
+    let (_relay, url) = relay_server().await;
+    let a = device().await;
+    turn_on(&a, &url).await;
+
+    a.host.apply().await.unwrap();
+
+    let mut activity = a.host.activity();
+    timeout(WAIT, activity.wait_for(|now| *now == SyncActivity::Idle))
+        .await
+        .expect("no peers, so nothing runs")
+        .unwrap();
 }

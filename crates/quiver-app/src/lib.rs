@@ -8,6 +8,7 @@ mod devices;
 mod editor;
 mod palette;
 mod sync;
+mod sync_indicator;
 mod theme;
 
 use std::path::PathBuf;

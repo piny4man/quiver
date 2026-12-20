@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use quiver_core::{LaunchTarget, NewTabSet, Store, SyncSettings, TabEntry, TabSet};
 use quiver_launch::{Environment, Window};
-use quiver_sync::{KeyringTokens, PairTicket, PeerStatus, SyncHost, TokenError};
+use quiver_sync::{KeyringTokens, PairTicket, PeerStatus, SyncActivity, SyncHost, TokenError};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use url::Url;
@@ -82,6 +82,8 @@ pub trait Backend {
     fn devices(&self) -> Result<Vec<Device>, String>;
     /// Changes whenever a device pairs or a sync with one ends.
     fn device_statuses(&self) -> DeviceStatuses;
+    /// Whether sync is off, waiting, running or failed to start.
+    fn sync_activity(&self) -> watch::Receiver<SyncActivity>;
     /// Makes a one-time ticket for another device to pair with this one.
     fn invite(&self) -> PairFuture;
     /// Pairs with the device that made `ticket`. Resolves to its name.
@@ -269,6 +271,10 @@ impl Backend for StoreBackend {
 
     fn device_statuses(&self) -> DeviceStatuses {
         self.sync.statuses()
+    }
+
+    fn sync_activity(&self) -> watch::Receiver<SyncActivity> {
+        self.sync.activity()
     }
 
     fn invite(&self) -> PairFuture {

@@ -454,7 +454,7 @@ fn display_name(device: &Device) -> String {
 }
 
 /// How the last sync with a device went, and whether it failed.
-fn status_line(status: &PeerStatus, now: DateTime<Utc>) -> (String, bool) {
+pub(crate) fn status_line(status: &PeerStatus, now: DateTime<Utc>) -> (String, bool) {
     if let Some(error) = &status.error {
         return (format!("Could not sync: {error}"), true);
     }
