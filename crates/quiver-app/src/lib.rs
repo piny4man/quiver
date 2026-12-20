@@ -4,6 +4,7 @@
 mod about;
 mod app;
 mod backend;
+mod browsers;
 pub mod desktop;
 mod devices;
 mod editor;

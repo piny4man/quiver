@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
-use quiver_core::{BrowserKind, LaunchTarget, NewTabSet, Store, SyncSettings, TabEntry, TabSet};
+use quiver_core::{
+    BrowserKind, LaunchSettings, LaunchTarget, NewTabSet, Store, SyncSettings, TabEntry, TabSet,
+};
 use quiver_launch::{Environment, Window};
 use quiver_sync::{KeyringTokens, PairTicket, PeerStatus, SyncActivity, SyncHost, TokenError};
 use tokio::runtime::Handle;
@@ -122,6 +124,23 @@ pub trait Backend {
     fn data_dir(&self) -> PathBuf;
     /// Opens a web address or a folder in the user's default app.
     fn open_external(&self, target: &str) -> Result<(), String>;
+    /// The supported browsers installed on this machine, Zen first.
+    fn browsers(&self) -> Vec<BrowserKind>;
+    /// This machine's launch settings.
+    fn launch_settings(&self) -> Result<LaunchSettings, String>;
+    /// Saves the launch settings.
+    fn save_launch_settings(&self, settings: &LaunchSettings) -> Result<(), String>;
+}
+
+/// The browser a set opened in, and the one it was meant for when Quiver
+/// does not support that one.
+fn describe(launched: &quiver_launch::Launched) -> String {
+    let browser = launched.browser.kind.to_string();
+    match &launched.instead_of {
+        Some(BrowserKind::Other(name)) => format!("{browser} ({name} is not supported)"),
+        Some(other) => format!("{browser} ({other} is not supported)"),
+        None => browser,
+    }
 }
 
 /// Why a device the user picked cannot be changed.
@@ -200,12 +219,16 @@ impl Backend for StoreBackend {
         let env = self.env.clone();
         // The launcher blocks while it waits for a browser window; keep that
         // off the UI thread.
+        let settings = match self.launch_settings() {
+            Ok(settings) => settings,
+            Err(e) => return Box::pin(async move { Err(e) }),
+        };
         let task = self
             .runtime
-            .spawn_blocking(move || quiver_launch::launch(&env, &set));
+            .spawn_blocking(move || quiver_launch::launch(&env, &set, &settings));
         Box::pin(async move {
             match task.await {
-                Ok(Ok(browser)) => Ok(browser.kind.to_string()),
+                Ok(Ok(launched)) => Ok(describe(&launched)),
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(e) => Err(format!("launcher crashed: {e}")),
             }
@@ -358,6 +381,25 @@ impl Backend for StoreBackend {
         data_dir(&self.env)
     }
 
+    fn browsers(&self) -> Vec<BrowserKind> {
+        quiver_launch::installed_browsers(&self.env)
+            .into_iter()
+            .map(|browser| browser.kind)
+            .collect()
+    }
+
+    fn launch_settings(&self) -> Result<LaunchSettings, String> {
+        self.runtime
+            .block_on(self.store.launch_settings())
+            .map_err(|e| e.to_string())
+    }
+
+    fn save_launch_settings(&self, settings: &LaunchSettings) -> Result<(), String> {
+        self.runtime
+            .block_on(self.store.set_launch_settings(settings))
+            .map_err(|e| e.to_string())
+    }
+
     fn open_external(&self, target: &str) -> Result<(), String> {
         let mut child = std::process::Command::new("xdg-open")
             .arg(target)
@@ -500,6 +542,56 @@ mod tests {
         assert_eq!(
             runtime.block_on(backend.capture()).unwrap_err(),
             CaptureError::Unsupported { browser: None }
+        );
+    }
+
+    #[test]
+    fn launch_settings_are_saved() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let backend = backend(&runtime);
+        assert_eq!(
+            backend.launch_settings().unwrap(),
+            LaunchSettings::default()
+        );
+        let on = LaunchSettings {
+            xdg_open_fallback: true,
+        };
+
+        backend.save_launch_settings(&on).unwrap();
+
+        assert_eq!(backend.launch_settings().unwrap(), on);
+    }
+
+    #[test]
+    fn no_browser_is_installed_in_an_empty_environment() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        assert!(backend(&runtime).browsers().is_empty());
+    }
+
+    #[test]
+    fn describe_names_the_browser_and_any_unsupported_one_it_replaced() {
+        let zen = |instead_of| quiver_launch::Launched {
+            browser: quiver_launch::DetectedBrowser {
+                kind: BrowserKind::Zen,
+                command: vec!["zen".into()],
+                desktop_id: None,
+            },
+            instead_of,
+        };
+
+        assert_eq!(describe(&zen(None)), "zen");
+        assert_eq!(
+            describe(&zen(Some(BrowserKind::Other("vivaldi-stable".into())))),
+            "zen (vivaldi-stable is not supported)"
         );
     }
 

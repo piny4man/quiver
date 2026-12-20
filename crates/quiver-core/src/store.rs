@@ -15,13 +15,15 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::model::{
-    BrowserKind, DeviceId, LaunchTarget, NewTabSet, Peer, Stamp, SyncSettings, TabEntry, TabSet,
+    BrowserKind, DeviceId, LaunchSettings, LaunchTarget, NewTabSet, Peer, Stamp, SyncSettings,
+    TabEntry, TabSet,
 };
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 const SYNC_ENABLED: &str = "sync.enabled";
 const SYNC_RELAY_URL: &str = "sync.relay_url";
+const LAUNCH_XDG_OPEN_FALLBACK: &str = "launch.xdg_open_fallback";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -321,6 +323,28 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    /// This machine's launch settings. The `xdg-open` fallback is off when
+    /// never saved.
+    pub async fn launch_settings(&self) -> Result<LaunchSettings> {
+        let fallback: Option<String> = sqlx::query_scalar("SELECT value FROM meta WHERE key = ?")
+            .bind(LAUNCH_XDG_OPEN_FALLBACK)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(LaunchSettings {
+            xdg_open_fallback: fallback.as_deref() == Some("1"),
+        })
+    }
+
+    /// Saves this machine's launch settings.
+    pub async fn set_launch_settings(&self, settings: &LaunchSettings) -> Result<()> {
+        sqlx::query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+            .bind(LAUNCH_XDG_OPEN_FALLBACK)
+            .bind(if settings.xdg_open_fallback { "1" } else { "0" })
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// This machine's sync settings. Off when never saved.

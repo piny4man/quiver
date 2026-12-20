@@ -5,12 +5,13 @@
 use std::rc::Rc;
 
 use freya::prelude::*;
-use quiver_core::TabSet;
+use quiver_core::{LaunchSettings, TabSet};
 use quiver_launch::{CAPTURE_BROWSERS, Window};
 use uuid::Uuid;
 
 use crate::about::AboutPanel;
 use crate::backend::{Backend, CaptureError, SyncState};
+use crate::browsers::BrowsersPanel;
 use crate::desktop;
 use crate::editor::Editor;
 use crate::icons::{self, Icon};
@@ -42,6 +43,8 @@ enum Pane {
     NoBrowser(Option<String>),
     Set(Uuid),
     Sync(SyncState),
+    /// The supported browsers and the launch settings, as saved.
+    Browsers(LaunchSettings),
     About,
 }
 
@@ -73,6 +76,8 @@ impl App for QuiverApp {
         use_provide_context(|| self.backend.clone());
         let mut sets = use_state(|| self.sets.clone());
         let mut pane = use_state(|| Pane::Empty);
+        // Looked up again whenever the Browsers screen opens.
+        let mut installed = use_state(|| self.backend.browsers());
         let mut status = use_state(|| None::<Status>);
         let mut filter = use_state(String::new);
         let search = use_a11y();
@@ -211,7 +216,10 @@ impl App for QuiverApp {
                     if search.is_focused() {
                         filter.set(String::new());
                     }
-                    if matches!(*pane.peek(), Pane::Picking(_) | Pane::Sync(_) | Pane::About) {
+                    if matches!(
+                        *pane.peek(),
+                        Pane::Picking(_) | Pane::Sync(_) | Pane::Browsers(_) | Pane::About
+                    ) {
                         pane.set(Pane::Empty);
                     }
                     return;
@@ -232,6 +240,19 @@ impl App for QuiverApp {
                 }
                 Err(e) => status.set(Some(Status::Error(format!(
                     "Could not read sync settings: {e}"
+                )))),
+            }
+        };
+        let on_browsers = {
+            let backend = self.backend.clone();
+            move |_: Event<PressEventData>| match backend.launch_settings() {
+                Ok(settings) => {
+                    status.set(None);
+                    installed.set(backend.browsers());
+                    pane.set(Pane::Browsers(settings));
+                }
+                Err(e) => status.set(Some(Status::Error(format!(
+                    "Could not read the browser settings: {e}"
                 )))),
             }
         };
@@ -409,10 +430,17 @@ impl App for QuiverApp {
                 SyncPanel::new(state, EventHandler::new(move |()| pane.set(Pane::Empty)))
                     .into_element()
             }
+            (Pane::Browsers(settings), _) => BrowsersPanel::new(
+                settings,
+                installed.read().clone(),
+                EventHandler::new(move |()| pane.set(Pane::Empty)),
+            )
+            .into_element(),
             (Pane::About, _) => {
                 AboutPanel::new(EventHandler::new(move |()| pane.set(Pane::Empty))).into_element()
             }
             (Pane::Set(_), Some(set)) => Editor::new(set.clone(), on_save, on_open, on_delete)
+                .installed(installed.read().clone())
                 .key(set.id)
                 .into_element(),
             (Pane::NoBrowser(browser), _) => {
@@ -575,17 +603,27 @@ impl App for QuiverApp {
                             .width(Size::fill())
                             .horizontal()
                             .content(Content::Flex)
-                            .spacing(GAP)
+                            .spacing(GAP_SMALL)
+                            // Compact, so all three fit the sidebar's width.
                             .child(
                                 Button::new()
                                     .flat()
+                                    .compact()
                                     .width(Size::flex(1.))
                                     .on_press(move |_: Event<PressEventData>| on_sync(()))
-                                    .child("Sync settings"),
+                                    .child("Sync"),
                             )
                             .child(
                                 Button::new()
                                     .flat()
+                                    .compact()
+                                    .on_press(on_browsers)
+                                    .child("Browsers"),
+                            )
+                            .child(
+                                Button::new()
+                                    .flat()
+                                    .compact()
                                     .on_press(move |_: Event<PressEventData>| {
                                         status.set(None);
                                         pane.set(Pane::About);
@@ -708,7 +746,9 @@ mod tests {
     use std::time::Duration;
 
     use freya_testing::prelude::*;
-    use quiver_core::{BrowserKind, DeviceId, LaunchTarget, SyncSettings, TabEntry};
+    use quiver_core::{
+        BrowserKind, DeviceId, LaunchSettings, LaunchTarget, SyncSettings, TabEntry,
+    };
     use quiver_launch::Window;
     use url::Url;
 
@@ -762,6 +802,11 @@ mod tests {
         /// like the real ones that wait on the network.
         hold: Cell<bool>,
         held: RefCell<Vec<tokio::sync::oneshot::Sender<()>>>,
+        /// The supported browsers installed, in the order `browsers` gives.
+        browsers: Vec<BrowserKind>,
+        /// What `launch_settings` returns; `save_launch_settings` writes it.
+        launch: RefCell<LaunchSettings>,
+        launch_error: Option<String>,
     }
 
     impl FakeBackend {
@@ -818,6 +863,9 @@ mod tests {
                 open_external_error: None,
                 hold: Cell::new(false),
                 held: RefCell::default(),
+                browsers: quiver_launch::SUPPORTED_BROWSERS.to_vec(),
+                launch: RefCell::default(),
+                launch_error: None,
             }
         }
     }
@@ -953,6 +1001,22 @@ mod tests {
                 return Err(e.clone());
             }
             self.externals.borrow_mut().push(target.to_owned());
+            Ok(())
+        }
+
+        fn browsers(&self) -> Vec<BrowserKind> {
+            self.browsers.clone()
+        }
+
+        fn launch_settings(&self) -> Result<LaunchSettings, String> {
+            match &self.launch_error {
+                Some(error) => Err(error.clone()),
+                None => Ok(*self.launch.borrow()),
+            }
+        }
+
+        fn save_launch_settings(&self, settings: &LaunchSettings) -> Result<(), String> {
+            *self.launch.borrow_mut() = *settings;
             Ok(())
         }
     }
@@ -1324,6 +1388,159 @@ mod tests {
         assert_eq!(opened[0].target.browser, Some(BrowserKind::Brave));
         assert_eq!(opened[0].target.profile, None);
         assert!(backend.saved.borrow().is_empty());
+    }
+
+    fn with_browsers(browsers: &[BrowserKind]) -> FakeBackend {
+        FakeBackend {
+            browsers: browsers.to_vec(),
+            ..FakeBackend::default()
+        }
+    }
+
+    #[test]
+    fn the_editor_offers_only_installed_browsers() {
+        let (mut runner, backend) =
+            launch_with(with_browsers(&[BrowserKind::Zen, BrowserKind::Brave]));
+        click(&mut runner, "Work");
+
+        assert!(has_text(&runner, "Zen"));
+        assert!(has_text(&runner, "Brave"));
+        assert!(!has_text(&runner, "Firefox"), "{:?}", texts(&runner));
+
+        click(&mut runner, "Open in…");
+        // The menu sits above the browser chips: one more of each, none of Firefox.
+        assert!(!has_text(&runner, "Firefox"));
+        click_nth(&mut runner, "Brave", 0);
+        assert_eq!(
+            backend.opened.borrow()[0].target.browser,
+            Some(BrowserKind::Brave)
+        );
+    }
+
+    #[test]
+    fn a_set_pinned_to_a_browser_that_is_not_installed_says_so() {
+        // Work is pinned to Zen.
+        let (mut runner, _) = launch_with(with_browsers(&[BrowserKind::Brave]));
+        click(&mut runner, "Work");
+
+        assert!(has_text(&runner, "Zen (not installed)"));
+        assert!(has_text(
+            &runner,
+            "Zen is not installed, so this set cannot open. Pick another browser."
+        ));
+        assert_eq!(
+            look_of(&runner, "Zen (not installed)").0,
+            Some(crate::theme::ACCENT)
+        );
+
+        click(&mut runner, "Brave");
+
+        assert!(!has_text(&runner, "Zen (not installed)"));
+        assert!(!has_text(
+            &runner,
+            "Zen is not installed, so this set cannot open. Pick another browser."
+        ));
+    }
+
+    #[test]
+    fn with_no_supported_browser_the_editor_says_so() {
+        let (mut runner, _) = launch_with(with_browsers(&[]));
+        click(&mut runner, "Reading");
+
+        assert!(has_text(&runner, NO_BROWSER));
+        assert!(has_text(&runner, "System default"));
+    }
+
+    const NO_BROWSER: &str =
+        "No supported browser is installed. Install Zen, Firefox or Brave to open sets.";
+
+    #[test]
+    fn the_browsers_pane_lists_which_supported_browsers_are_installed() {
+        let (mut runner, _) = launch_with(with_browsers(&[BrowserKind::Zen, BrowserKind::Brave]));
+
+        click(&mut runner, "Browsers");
+
+        let shown = texts(&runner);
+        let pos = |text: &str| {
+            shown
+                .iter()
+                .position(|t| t == text)
+                .unwrap_or_else(|| panic!("{text:?} in {shown:?}"))
+        };
+        assert!(pos("Zen") < pos("Firefox") && pos("Firefox") < pos("Brave"));
+        assert_eq!(
+            shown.iter().filter(|t| *t == "Installed").count(),
+            2,
+            "{shown:?}"
+        );
+        assert_eq!(shown.iter().filter(|t| *t == "Not installed").count(), 1);
+        assert!(!has_text(&runner, NO_BROWSER));
+    }
+
+    #[test]
+    fn the_browsers_pane_says_when_none_is_installed() {
+        let (mut runner, _) = launch_with(with_browsers(&[]));
+
+        click(&mut runner, "Browsers");
+
+        assert!(has_text(&runner, NO_BROWSER));
+    }
+
+    #[test]
+    fn the_xdg_open_switch_is_off_and_saves_when_turned_on() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "Browsers");
+        let (on, at) = the_switch(&runner);
+        assert!(!on);
+
+        runner.click_cursor(at);
+        runner.poll_n(Duration::from_millis(1), 3);
+
+        assert!(the_switch(&runner).0);
+        assert_eq!(
+            *backend.launch.borrow(),
+            LaunchSettings {
+                xdg_open_fallback: true
+            }
+        );
+    }
+
+    #[test]
+    fn the_xdg_open_switch_shows_the_saved_setting() {
+        let backend = FakeBackend::default();
+        backend.launch.borrow_mut().xdg_open_fallback = true;
+        let (mut runner, _) = launch_with(backend);
+
+        click(&mut runner, "Browsers");
+
+        assert!(the_switch(&runner).0);
+    }
+
+    #[test]
+    fn the_browsers_pane_reports_unreadable_settings() {
+        let (mut runner, _) = launch_with(FakeBackend {
+            launch_error: Some("database is locked".into()),
+            ..FakeBackend::default()
+        });
+
+        click(&mut runner, "Browsers");
+
+        assert!(has_text(
+            &runner,
+            "Could not read the browser settings: database is locked"
+        ));
+    }
+
+    #[test]
+    fn esc_closes_the_browsers_pane() {
+        let (mut runner, _) = launch();
+        click(&mut runner, "Browsers");
+        assert!(has_text(&runner, "Not installed") || has_text(&runner, "Installed"));
+
+        runner.press_key(Key::Named(NamedKey::Escape));
+        runner.poll_n(Duration::from_millis(1), 3);
+
+        assert!(!has_text(&runner, "Installed"));
     }
 
     /// Background and text colour of the element whose own label shows
@@ -1846,7 +2063,7 @@ mod tests {
 
     fn launch_sync(backend: FakeBackend) -> (TestingRunner, Rc<FakeBackend>) {
         let (mut runner, backend) = launch_with(backend);
-        click(&mut runner, "Sync settings");
+        click(&mut runner, "Sync");
         (runner, backend)
     }
 
@@ -1856,8 +2073,8 @@ mod tests {
         backend
     }
 
-    /// The sync switch: whether it is on, and where to click it.
-    fn sync_switch(runner: &TestingRunner) -> (bool, (f64, f64)) {
+    /// The one switch on screen: whether it is on, and where to click it.
+    fn the_switch(runner: &TestingRunner) -> (bool, (f64, f64)) {
         let switches = runner.find_many(|node, element| {
             let a11y = element.accessibility();
             (a11y.builder.role() == AccessibilityRole::Switch).then(|| {
@@ -1866,12 +2083,12 @@ mod tests {
                 (on, (center.x as f64, center.y as f64))
             })
         });
-        assert_eq!(switches.len(), 1, "one sync switch");
+        assert_eq!(switches.len(), 1, "one switch");
         switches[0]
     }
 
     fn turn_sync_on(runner: &mut TestingRunner) {
-        let (on, at) = sync_switch(runner);
+        let (on, at) = the_switch(runner);
         assert!(!on);
         runner.click_cursor(at);
         runner.poll_n(Duration::from_millis(1), 3);
@@ -1999,7 +2216,7 @@ mod tests {
     fn sync_is_off_until_turned_on() {
         let (mut runner, _) = launch_sync(FakeBackend::default());
 
-        assert!(!sync_switch(&runner).0);
+        assert!(!the_switch(&runner).0);
         assert!(has_text(
             &runner,
             "Sync is off. Quiver makes no network connections."
@@ -2009,7 +2226,7 @@ mod tests {
 
         turn_sync_on(&mut runner);
 
-        assert!(sync_switch(&runner).0);
+        assert!(the_switch(&runner).0);
         assert!(!has_text(
             &runner,
             "Sync is off. Quiver makes no network connections."
@@ -2031,11 +2248,11 @@ mod tests {
              Install or unlock a keyring, such as GNOME Keyring or KWallet, then open this screen again."
         ));
 
-        let (_, at) = sync_switch(&runner);
+        let (_, at) = the_switch(&runner);
         runner.click_cursor(at);
         runner.poll_n(Duration::from_millis(1), 3);
 
-        assert!(!sync_switch(&runner).0, "the switch does not turn on");
+        assert!(!the_switch(&runner).0, "the switch does not turn on");
         assert!(!has_text(&runner, RELAY_FIELD));
         assert!(!has_text(&runner, "Save"));
         assert_eq!(backend.sync.borrow().settings, SyncSettings::default());
@@ -2618,9 +2835,9 @@ mod tests {
     fn sync_settings_stay_at_the_bottom_with_no_sets() {
         let (runner, _) = launch_sets(FakeBackend::default(), vec![]);
 
-        let (_, y) = input_or_label(&runner, "Sync settings");
+        let (_, y) = input_or_label(&runner, "Sync");
 
-        assert!(y > 700., "Sync settings at y = {y}");
+        assert!(y > 700., "Sync at y = {y}");
     }
 
     #[test]
@@ -2819,7 +3036,7 @@ mod tests {
     #[test]
     fn sync_settings_can_be_closed() {
         let (mut runner, _) = launch_sets(FakeBackend::default(), Vec::new());
-        click(&mut runner, "Sync settings");
+        click(&mut runner, "Sync");
         assert!(has_text(&runner, "Sync with my other devices"));
 
         click(&mut runner, "Close");
@@ -2926,14 +3143,16 @@ mod tests {
     }
 
     #[test]
-    fn about_sits_beside_sync_settings_at_the_bottom() {
+    fn sync_browsers_and_about_share_the_bottom_row() {
         let (runner, _) = launch();
 
         let (ax, ay) = input_or_label(&runner, "About");
-        let (sx, sy) = input_or_label(&runner, "Sync settings");
+        let (sx, sy) = input_or_label(&runner, "Sync");
+        let (bx, by) = input_or_label(&runner, "Browsers");
 
         assert!((ay - sy).abs() < 1., "same row: {ay} vs {sy}");
-        assert!(sx < ax, "Sync settings first");
+        assert!((by - sy).abs() < 1., "same row: {by} vs {sy}");
+        assert!(sx < bx && bx < ax, "Sync, Browsers, About");
         assert!(ay > 700., "at the bottom: {ay}");
     }
 }

@@ -118,7 +118,7 @@ Run it as a systemd service with `IROH_RELAY_ACCESS_TOKEN` set in the unit's env
 
 On each device:
 
-1. Open **Sync settings** in the sidebar.
+1. Open **Sync** in the sidebar.
 2. Turn on **Sync with my other devices**.
 3. Enter the relay URL, for example `relay.example.com`. A bare host means `https://`.
 4. Enter the token. Quiver asks for it once and saves it in the system keyring (Secret Service on Linux), never in its database. After that you can **Change token** or **Remove token** at any time.
@@ -133,7 +133,7 @@ These settings belong to each device and are never synced.
 
 You pair two devices once, with a ticket. A ticket holds this device's id, its relay and a secret. It works once and expires after 10 minutes. After pairing, each device has added the other, and they sync both ways.
 
-1. Turn sync on in each device's **Sync settings**, as above, and press **Save**. The **Devices** section appears below.
+1. Turn sync on in each device's **Sync** screen, as above, and press **Save**. The **Devices** section appears below.
 2. On the first device, press **Add a device**, then **Copy**. Keep Quiver open on this device until pairing is done.
 3. Send the ticket to the other device, for example in a message to yourself. Anyone who has the ticket can pair with this device in the next 10 minutes, so don't post it in public.
 4. On the second device, paste the ticket into **Paste a ticket from the other device** and press **Pair**. You see "Paired with …", and each device lists the other one.

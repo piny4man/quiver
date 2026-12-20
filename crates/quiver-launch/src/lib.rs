@@ -3,10 +3,12 @@
 //! The flow is detect → plan → run:
 //! - [`resolve`] finds the browser: the set's pinned one, else the system
 //!   default from `mimeapps.list` / `xdg-settings`. It runs on every launch,
-//!   so changing the default browser needs no Quiver config.
+//!   so changing the default browser needs no Quiver config. When that
+//!   browser is not one Quiver supports, [`launch`] picks the first of
+//!   [`installed_browsers`] instead, unless the `xdg-open` fallback is on.
 //! - [`plan`] turns the browser and URLs into command lines. Brave takes one
-//!   call. Zen and Firefox need a sequence (see `docs/spikes/browser-cli.md`). Unknown
-//!   browsers fall back to `xdg-open` per URL.
+//!   call. Zen and Firefox need a sequence (see `docs/spikes/browser-cli.md`). Other
+//!   browsers get `xdg-open` per URL.
 //! - [`launch`] does both and spawns the commands detached.
 //!
 //! [`capture`] goes the other way: it reads the windows a browser has open
@@ -24,11 +26,11 @@ mod snss;
 pub use capture::{CAPTURE_BROWSERS, Window, capture};
 pub use env::{Environment, WindowWait};
 pub use plan::{Plan, Step, ZenState, plan};
-pub use resolve::{DetectedBrowser, resolve};
+pub use resolve::{DetectedBrowser, SUPPORTED_BROWSERS, installed_browsers, resolve};
 
 use std::path::PathBuf;
 
-use quiver_core::{BrowserKind, TabSet};
+use quiver_core::{BrowserKind, LaunchSettings, TabSet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -36,6 +38,8 @@ pub enum Error {
     EmptySet,
     #[error("{0} is not installed (no .desktop file or binary found)")]
     BrowserNotFound(BrowserKind),
+    #[error("no supported browser is installed: Quiver opens sets in Zen, Firefox or Brave")]
+    NoSupportedBrowser,
     #[error("{browser} has no profile {requested:?} (available: {})", available.join(", "))]
     UnknownProfile {
         browser: BrowserKind,
@@ -63,16 +67,43 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// What [`launch`] opened the set in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launched {
+    pub browser: DetectedBrowser,
+    /// The unsupported browser the set would have opened in, when
+    /// [`Launched::browser`] was picked in its place.
+    pub instead_of: Option<BrowserKind>,
+}
+
 /// Opens every tab of `set`, in order, in one new browser window.
 ///
-/// Returns the browser that was used. Commands are spawned detached; this
-/// does not wait for the browser to exit.
-pub fn launch(env: &Environment, set: &TabSet) -> Result<DetectedBrowser> {
+/// A set whose browser Quiver does not support opens in the first of
+/// [`installed_browsers`], without its pinned profile, which belonged to the
+/// other browser. With `settings.xdg_open_fallback` on, it goes to
+/// `xdg-open` instead.
+///
+/// Commands are spawned detached; this does not wait for the browser to exit.
+pub fn launch(env: &Environment, set: &TabSet, settings: &LaunchSettings) -> Result<Launched> {
     if set.tabs.is_empty() {
         return Err(Error::EmptySet);
     }
-    let browser = resolve(env, &set.target)?;
-    let profile = match &set.target.profile {
+    let mut browser = resolve(env, &set.target)?;
+    let mut requested_profile = set.target.profile.as_deref();
+    let mut instead_of = None;
+    if let BrowserKind::Other(name) = &browser.kind
+        && !settings.xdg_open_fallback
+    {
+        let supported = installed_browsers(env)
+            .into_iter()
+            .next()
+            .ok_or(Error::NoSupportedBrowser)?;
+        // `resolve` names a missing default browser "unknown".
+        instead_of = (name != "unknown").then(|| browser.kind.clone());
+        browser = supported;
+        requested_profile = None;
+    }
+    let profile = match requested_profile {
         Some(requested) => profile::validate(env, &browser, requested)?,
         None => None,
     };
@@ -87,5 +118,8 @@ pub fn launch(env: &Environment, set: &TabSet) -> Result<DetectedBrowser> {
     };
     let plan = plan(&browser, profile.as_deref(), &urls, zen)?;
     run::execute(env, &plan)?;
-    Ok(browser)
+    Ok(Launched {
+        browser,
+        instead_of,
+    })
 }

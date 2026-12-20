@@ -32,6 +32,35 @@ pub fn resolve(env: &Environment, target: &LaunchTarget) -> Result<DetectedBrows
     }
 }
 
+/// The browsers Quiver opens sets in, in the order one is picked when the
+/// set's browser is not one of them.
+pub const SUPPORTED_BROWSERS: [BrowserKind; 3] =
+    [BrowserKind::Zen, BrowserKind::Firefox, BrowserKind::Brave];
+
+/// The supported browsers installed on this machine, in
+/// [`SUPPORTED_BROWSERS`] order. The system default counts under whatever
+/// `.desktop` id it has; the others are found by their known ids, Flatpak
+/// included, or their binary on `PATH`.
+pub fn installed_browsers(env: &Environment) -> Vec<DetectedBrowser> {
+    let default = system_default(env).filter(|d| runnable(env, d));
+    SUPPORTED_BROWSERS
+        .iter()
+        .filter_map(|kind| match &default {
+            Some(d) if &d.kind == kind => Some(d.clone()),
+            _ => installed(env, kind),
+        })
+        .collect()
+}
+
+/// Whether the program a `.desktop` file runs is there. Uninstalling a
+/// browser can leave its desktop file behind.
+fn runnable(env: &Environment, browser: &DetectedBrowser) -> bool {
+    browser
+        .command
+        .first()
+        .is_some_and(|program| env.find_program(program).is_some())
+}
+
 /// The first `https` handler with a usable `Exec` line.
 fn system_default(env: &Environment) -> Option<DetectedBrowser> {
     desktop::default_handlers(env)
@@ -94,7 +123,7 @@ fn installed(env: &Environment, kind: &BrowserKind) -> Option<DetectedBrowser> {
     };
     ids.iter()
         .filter_map(|id| from_desktop(env, id))
-        .find(|b| &b.kind == kind)
+        .find(|b| &b.kind == kind && runnable(env, b))
         .or_else(|| {
             binaries
                 .iter()
