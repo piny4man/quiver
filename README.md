@@ -2,9 +2,11 @@
 
 # Quiver
 
-Quiver saves sets of browser tabs and opens each set in one new window of your default browser. It uses the browser's normal command line, with no extension.
+Quiver saves sets of browser tabs and opens each set in one new window of your browser. It works on Linux with Brave, Zen and Firefox, installed normally or as a Flatpak. It runs the browser's own command line, so it needs no browser extension.
 
-It supports Brave, Zen and Firefox on Linux, either installed normally or as a Flatpak. Other browsers fall back to `xdg-open`, which opens each URL on its own.
+- Save a set by pasting URLs or by capturing an open browser window.
+- Open a set from the desktop app, the command line, or a key binding.
+- Sync your sets between your devices through a relay you run yourself. Sync is optional.
 
 ## Install
 
@@ -16,42 +18,95 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/piny4man/quiver/release
 
 This puts `quiver` (the command line) and `quiver-app` (the desktop app) in `~/.local/bin`. To update, run the same command again.
 
-The first time `quiver-app` runs, it adds Quiver to your app launcher. To add it without opening the app, run `quiver desktop install`. To take it out of the launcher, run `quiver desktop remove`.
+The first time `quiver-app` runs, it adds Quiver to your app launcher.
 
-To uninstall, run `quiver uninstall`. It removes `quiver`, `quiver-app` and the launcher entry, and keeps your sets. To delete the sets, the sync settings and the keyring entries too, run `quiver uninstall --purge`.
+To uninstall, run `quiver uninstall`. It removes both programs and the launcher entry, and keeps your sets. To delete your sets, sync settings and keyring entries too, run `quiver uninstall --purge`.
 
-To build from source instead:
+To build from source instead, install Rust and run:
 
 ```sh
 cargo install --path crates/quiver
 ```
 
-### Releasing
+## Quick start
 
-Push a version tag, for example `git tag v1.0.0 && git push origin v1.0.0`. The `Release` workflow builds both architectures with [dist](https://opensource.axo.dev/cargo-dist/) and publishes a GitHub Release with the tarballs, checksums and the installer. After changing `dist-workspace.toml`, run `dist generate` to refresh `.github/workflows/release.yml`.
+### In the app
 
-## Usage
+1. Open **Quiver** from your app launcher, or run `quiver-app`.
+2. Press **Capture window** to save the tabs of an open browser window. Or press **New set** (`Ctrl+N`), name it, and add URLs one by one.
+3. Select a set and press **Open** (`Ctrl+O`). Its tabs open in one new browser window.
+
+Edits save on their own. `Ctrl+F` searches your sets and `Esc` cancels.
+
+### On the command line
 
 ```sh
-quiver add Operations https://grafana.example.com status.example.com   # https:// is added when missing
-wl-paste | quiver add Reading          # or paste a list, then press Ctrl-D
+quiver add Operations https://grafana.example.com status.example.com
+quiver capture Research          # save the tabs of an open browser window
 quiver list
-quiver open Operations            # opens in the current default browser
-quiver open Operations --browser zen
-quiver capture Research           # saves the tabs of an open browser window as a new set
-quiver capture Research --browser zen --window 2
+quiver open Operations
 ```
 
-- `quiver add` creates the set, or appends to it if it already exists.
-- With no URLs on the command line, `quiver add` reads them from stdin. URLs can be separated by spaces or newlines, and `#` starts a comment.
-- `quiver capture` reads the browser's own session file and never writes to it. Firefox, Zen and Brave are supported. Brave's `--profile` takes the profile's display name or its directory name, such as `Default`. Brave saves page titles late, so some tabs may be saved without a title. When several windows are open it lists them: pick one with `--window <number>`. Only web and file pages are saved.
-- In the desktop app (`cargo run -p quiver --bin quiver-app`), **Capture window** does the same with the default browser. With several windows open it lists them so you can pick one. The set is named after the window, with a number added when that name is taken.
-- **Delete** in the app's editor removes a set after you confirm it.
-- For a fast app, run it with `cargo run --release -p quiver --bin quiver-app`. To see where render time goes, add `--features hotpath`. The report prints when the window closes.
-- Set names are not case-sensitive.
-- Sets are stored in `$XDG_DATA_HOME/quiver/quiver.db`.
+## Capture a window
 
-Quiver finds the default browser again on every launch, so changing it needs no Quiver setting.
+`quiver capture <name>` and **Capture window** in the app read your browser's session file and save the tabs of one window as a new set. They never write to the session file. Firefox, Zen and Brave are supported.
+
+When several windows are open, Quiver lists them so you can pick one. See [Browsers](docs/browsers.md#capture) for profiles and other details.
+
+## Sync
+
+Sync is off by default. While it is off, Quiver makes no network connections.
+
+To sync between your devices, run your own relay, enter it under **Settings → Sync** on each device, and pair the devices with a one-time ticket. See [Self-host a relay](docs/self-host-relay.md).
+
+## Browsers
+
+A set opens in the browser you pass with `--browser`, else in the browser the set is pinned to, else in your system's default browser. Quiver looks up the default browser on every launch.
+
+On Zen 1.25 or later, you don't need to change any Zen setting. See [Browsers](docs/browsers.md) for older Zen versions, unsupported default browsers and the `xdg-open` option.
+
+## Command-line reference
+
+Set names are not case-sensitive. Sets are stored in `$XDG_DATA_HOME/quiver/quiver.db`, usually `~/.local/share/quiver/quiver.db`.
+
+### `quiver list`
+
+Lists your sets with their tab counts. `--names` prints only the names, one per line, for pickers such as rofi.
+
+### `quiver open <name>`
+
+Opens every tab of a set in one new browser window. `--browser brave|zen|firefox` uses that browser this time, instead of the set's own or the default one.
+
+### `quiver add <name> [urls]...`
+
+Adds URLs to a set, and creates the set if it does not exist. `https://` is added when a URL has no scheme.
+
+With no URLs on the command line, it reads them from stdin. URLs can be separated by spaces or newlines, and `#` starts a comment:
+
+```sh
+wl-paste | quiver add Reading
+quiver add Reading               # then paste a list and press Ctrl-D
+```
+
+### `quiver capture <name>`
+
+Saves the tabs of an open browser window as a new set.
+
+- `--browser brave|zen|firefox` reads that browser instead of the default one, and pins the set to it.
+- `--profile <profile>` reads that profile instead of the one used last, and pins the set to it. For Brave, give the profile's display name or its directory name, such as `Default`.
+- `--window <number>` picks a window from the list Quiver prints when several are open.
+
+### `quiver pair [ticket]`
+
+Pairs this device with another one, for sync. Without a ticket, it prints one and waits for the other device. With a ticket, it joins the device that printed it. Close the app first, because the app and the command line share one device id.
+
+### `quiver desktop install` and `quiver desktop remove`
+
+Adds Quiver to the app launcher, or takes it out. The app adds itself when it starts, so you rarely need `install`.
+
+### `quiver uninstall`
+
+Removes `quiver`, `quiver-app` and the launcher entry, and keeps your sets. `--purge` also deletes the sets, the sync settings, and the relay token and device key in the keyring.
 
 ## Hyprland
 
@@ -73,20 +128,30 @@ Or with walker:
 bind = SUPER SHIFT, O, exec, quiver list --names | walker --dmenu | xargs -r -d '\n' quiver open
 ```
 
-## Zen: recommended settings
+## More docs
 
-Zen needs two settings to open a set in one clean window:
+- [Docs index](docs/README.md)
+- [Changelog](CHANGELOG.md)
 
-- `zen.window-sync.enabled` set to `false` in `about:config`. Otherwise every window mirrors the same tab list.
-- Links from other apps routed to the most recent space instead of a "little window": `{"defaultRouteExternal":"most-recent-space"}` in the profile's `zen-space-routing.jsonlz4`. Otherwise the extra tabs open as pop-ups.
+## Development
 
-Quiver never changes your browser profiles. Without these settings, the tabs still open, but some land in pop-up windows. See [docs/spikes/browser-cli.md](docs/spikes/browser-cli.md) for details.
+Quiver is a Rust workspace. The desktop app uses [Freya](https://freyaui.dev). See [AGENTS.md](AGENTS.md) for the layout and the performance checks.
 
-On Hyprland, Quiver waits until the new Zen window has focus before it adds the other tabs. Elsewhere it waits a fixed 1.5 s.
+```sh
+cargo run --release -p quiver --bin quiver-app   # the app, built for speed
+cargo test --workspace
+cargo bench-gui                                  # GUI timings with a 500-tab set
+```
 
-## Sync
+To see where render time goes in the app, add `--features hotpath`. The report prints when the window closes.
 
-Sync is off by default, and with it off Quiver makes no network connections. To sync between your devices, run your own relay, enter it under **Settings → Sync**, and pair the devices. See [docs/self-host-relay.md](docs/self-host-relay.md).
+### Releasing
+
+1. In [CHANGELOG.md](CHANGELOG.md), rename **Unreleased** to the new version and today's date.
+2. Set the same version in the root `Cargo.toml`.
+3. Merge, then push a version tag, for example `git tag v1.0.0 && git push origin v1.0.0`.
+
+The `Release` workflow builds both architectures with [dist](https://opensource.axo.dev/cargo-dist/), and publishes a GitHub Release with the tarballs, checksums, the installer, and the changelog section as release notes. After changing `dist-workspace.toml`, run `dist generate` to refresh `.github/workflows/release.yml`.
 
 ## License
 

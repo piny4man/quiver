@@ -1,0 +1,49 @@
+# Changelog
+
+All notable changes to Quiver are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Quiver uses [Semantic Versioning](https://semver.org/).
+
+The release workflow uses the section for the tagged version as the GitHub Release notes. Before you tag a release, rename **Unreleased** to the version and date.
+
+## [Unreleased]
+
+### Added
+
+- Quiver adds itself to the app launcher, with its icon, the first time `quiver-app` runs. `quiver desktop install` and `quiver desktop remove` add or remove the launcher entry by hand.
+- `quiver uninstall` removes both programs and the launcher entry. Your sets stay unless you add `--purge`.
+- New logo, and an app theme built from its colours.
+- A welcome screen for new users, which names the browsers that capture supports.
+- Search for a set in the sidebar. Keyboard shortcuts: `Ctrl+N` new set, `Ctrl+F` search, `Ctrl+O` open, `Ctrl+S` save, `Esc` to cancel.
+- The sidebar shows when sync is running, when it last finished, and when it failed.
+- A Settings page with three sections: Sync, Browsers and About. About shows the version, the license and the data folder.
+- The Browsers section lists the supported browsers that are installed. The set editor offers only those.
+- An option to hand sets for unsupported browsers to `xdg-open`. It is off by default.
+
+### Changed
+
+- Edits to a set save on their own.
+- Messages show inline, next to what they are about, and capture runs in the background.
+- Removing the relay token asks for confirmation first.
+- The set editor and the device list use the same layout.
+- When the default browser isn't supported, a set opens in the first supported browser that is installed, not through `xdg-open`. The new option brings back `xdg-open`.
+
+### Fixed
+
+- Zen 1.25 and later: tabs no longer open in Little Zen pop-ups.
+- Zen 1.25 and later: when Zen is already open, a set opens in its own window, in order, and window sync no longer copies other tabs into it.
+- Sync keeps a merge when the other device closes the connection before confirming it.
+
+## [0.1.0] - 2026-12-20
+
+First release.
+
+### Added
+
+- Save sets of tabs and open each set in one new window of the default browser: Brave, Zen or Firefox, installed normally or as a Flatpak.
+- The `quiver` command line: `list`, `open`, `add`, `capture` and `pair`.
+- Capture an open Firefox, Zen or Brave window as a set, from the command line or the app.
+- The `quiver-app` desktop app, built with Freya. It lists, edits, opens, captures and deletes sets, and stays fast with hundreds of tabs.
+- Optional sync between your devices over your own relay, with one-time pairing tickets. The relay token is kept in the system keyring.
+- Linux builds for x86_64 and aarch64, with a one-line installer.
+
+[Unreleased]: https://github.com/piny4man/quiver/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/piny4man/quiver/releases/tag/v0.1.0
