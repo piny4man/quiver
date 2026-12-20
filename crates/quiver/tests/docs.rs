@@ -53,8 +53,30 @@ fn the_changelog_has_notes_for_this_version() {
 }
 
 #[test]
+fn maintainer_steps_live_in_contributing_not_the_readme() {
+    let readme = read("README.md");
+    let contributing = read("CONTRIBUTING.md");
+    assert!(
+        readme.contains("](CONTRIBUTING.md)"),
+        "README does not link CONTRIBUTING.md"
+    );
+    assert!(
+        !readme.contains("Releasing"),
+        "README still holds the release steps"
+    );
+    assert!(
+        contributing.contains("## Releasing"),
+        "CONTRIBUTING.md has no release steps"
+    );
+}
+
+#[test]
 fn relative_links_in_the_user_docs_point_at_files() {
-    let mut pages = vec!["README.md".to_owned(), "CHANGELOG.md".to_owned()];
+    let mut pages = vec![
+        "README.md".to_owned(),
+        "CHANGELOG.md".to_owned(),
+        "CONTRIBUTING.md".to_owned(),
+    ];
     for entry in fs::read_dir(repo().join("docs")).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|ext| ext == "md") {
