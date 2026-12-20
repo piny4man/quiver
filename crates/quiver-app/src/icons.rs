@@ -10,6 +10,8 @@ pub enum Icon {
     Down,
     Remove,
     Rename,
+    Plus,
+    Capture,
 }
 
 impl Icon {
@@ -19,12 +21,28 @@ impl Icon {
             Icon::Down => include_bytes!("../assets/icons/down.svg"),
             Icon::Remove => include_bytes!("../assets/icons/remove.svg"),
             Icon::Rename => include_bytes!("../assets/icons/rename.svg"),
+            Icon::Plus => include_bytes!("../assets/icons/plus.svg"),
+            Icon::Capture => include_bytes!("../assets/icons/capture.svg"),
         }
     }
 }
 
 /// Side of the drawn icon.
 const ICON_SIZE: f32 = 16.;
+
+/// `icon` drawn in the text colour around it, named `name` for screen
+/// readers. For icons inside a button with other content.
+pub fn glyph(icon: Icon, name: &'static str) -> Rect {
+    rect()
+        .a11y_role(AccessibilityRole::Image)
+        .a11y_alt(name)
+        .child(
+            SvgViewer::new(icon.svg())
+                .show_loader(false)
+                .width(Size::px(ICON_SIZE))
+                .height(Size::px(ICON_SIZE)),
+        )
+}
 
 /// A flat button that shows only an icon. `name` is what screen readers
 /// say. No tooltip: one per visible tab row costs a millisecond a scroll.
@@ -84,18 +102,7 @@ impl Component for IconButton {
             .flat()
             .enabled(self.enabled)
             .on_press(self.on_press.clone())
-            .child(
-                rect()
-                    .a11y_role(AccessibilityRole::Image)
-                    .a11y_alt(self.name)
-                    .color(color)
-                    .child(
-                        SvgViewer::new(self.icon.svg())
-                            .show_loader(false)
-                            .width(Size::px(ICON_SIZE))
-                            .height(Size::px(ICON_SIZE)),
-                    ),
-            )
+            .child(glyph(self.icon, self.name).color(color))
     }
 
     fn render_key(&self) -> DiffKey {
