@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 /// put the window under the right entry.
 pub const APP_ID: &str = "dev.pinya.Quiver";
 
-const SVG: &[u8] = include_bytes!("../assets/icons/dev.pinya.Quiver.svg");
+/// The app icon as SVG: the launcher entry and the empty pane show it.
+pub(crate) const SVG: &[u8] = include_bytes!("../assets/icons/dev.pinya.Quiver.svg");
 
 const PNGS: [(u32, &[u8]); 7] = [
     (16, include_bytes!("../assets/icons/16.png")),
@@ -141,6 +142,21 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    /// Width and height from a PNG's header chunk.
+    fn png_size(png: &[u8]) -> (u32, u32) {
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+        assert_eq!(&png[12..16], b"IHDR");
+        let word = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+        (word(16), word(20))
+    }
+
+    #[test]
+    fn each_icon_is_the_size_it_is_installed_as() {
+        for (size, png) in PNGS {
+            assert_eq!(png_size(png), (size, size), "{size}.png");
+        }
+    }
 
     fn entry_path(data: &Path) -> PathBuf {
         data.join("applications/dev.pinya.Quiver.desktop")
