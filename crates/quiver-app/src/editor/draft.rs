@@ -1,5 +1,5 @@
-//! Unsaved edits to one tab set. The editor owns a [`Draft`]; Save turns it
-//! back into a [`TabSet`] through [`Draft::apply`].
+//! Edits to one tab set. The editor owns a [`Draft`] and saves each change
+//! by turning it back into a [`TabSet`] through [`Draft::apply`].
 
 use quiver_core::{BrowserKind, TabEntry, TabSet};
 use url::Url;

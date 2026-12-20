@@ -1,6 +1,9 @@
 //! Editor for one tab set. Keyed by set id, so switching sets drops the draft.
+//! Every change is saved as it is made; typing is saved after a pause.
 
 pub mod draft;
+
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use freya::prelude::*;
 use quiver_core::{BrowserKind, TabSet};
@@ -10,6 +13,57 @@ use crate::layout::{GAP, GAP_SECTION, GAP_SMALL, GAP_TIGHT, LABEL_WIDTH, PAGE_PA
 use crate::palette::{self, SWATCHES};
 use crate::shortcuts::{self, Shortcut};
 use draft::{Draft, DraftTab};
+
+/// How long typing in the name or profile must pause before it is saved.
+pub const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// What the editor says about the last change.
+#[derive(Clone, PartialEq)]
+enum SaveNote {
+    /// Typing waits for a pause before it is saved.
+    Saving,
+    Saved,
+    Failed(String),
+}
+
+/// Autosave bookkeeping kept outside reactive state: the pause timer and
+/// the flush when the editor closes reach it, and the flush runs after the
+/// editor's states may be gone.
+struct Autosave {
+    /// The edits last written, so a change back to them saves nothing.
+    saved: Draft,
+    /// The draft and set as of the last change, for the flush.
+    latest: Draft,
+    base: TabSet,
+    /// Name and profile typed since, waiting for a pause.
+    typed: Option<(String, String)>,
+    /// Bumped by every change; a pause timer only saves if still current.
+    generation: u64,
+}
+
+impl Autosave {
+    fn new(set: &TabSet, draft: &Draft) -> Self {
+        Self {
+            saved: draft.clone(),
+            latest: draft.clone(),
+            base: set.clone(),
+            typed: None,
+            generation: 0,
+        }
+    }
+
+    /// The set to write for typing still waiting for a pause, if any.
+    fn take_typed(&mut self) -> Option<TabSet> {
+        let (name, profile) = self.typed.take()?;
+        let mut current = self.latest.clone();
+        current.name = name;
+        current.profile = profile;
+        current.apply(&self.base).ok()
+    }
+}
+
+/// Saves a set and says whether it worked.
+pub type OnSave = Callback<TabSet, Result<(), String>>;
 
 /// Browsers offered as a default and in "Open in…".
 const BROWSERS: [(&str, BrowserKind); 3] = [
@@ -21,19 +75,19 @@ const BROWSERS: [(&str, BrowserKind); 3] = [
 #[derive(PartialEq)]
 pub struct Editor {
     set: TabSet,
-    on_save: EventHandler<TabSet>,
+    on_save: OnSave,
     on_open: EventHandler<TabSet>,
     on_delete: EventHandler<TabSet>,
     key: DiffKey,
 }
 
 impl Editor {
-    /// `on_save` gets the edited set; `on_open` gets the set to launch, with
+    /// `on_save` gets the set after each change; `on_open` gets the set to launch, with
     /// its target already decided; `on_delete` gets the saved set once the
     /// user has confirmed.
     pub fn new(
         set: TabSet,
-        on_save: impl Into<EventHandler<TabSet>>,
+        on_save: impl Into<OnSave>,
         on_open: impl Into<EventHandler<TabSet>>,
         on_delete: impl Into<EventHandler<TabSet>>,
     ) -> Self {
@@ -56,29 +110,126 @@ impl KeyExt for Editor {
 impl Component for Editor {
     #[cfg_attr(feature = "hotpath", hotpath::measure(label = "Editor::render"))]
     fn render(&self) -> impl IntoElement {
+        let base = use_reactive(&self.set);
         let mut draft = use_state(|| Draft::from_set(&self.set));
         let name = use_state(|| self.set.name.clone());
         let profile = use_state(|| self.set.target.profile.clone().unwrap_or_default());
         let mut new_url = use_state(String::new);
         let mut error = use_state(|| None::<String>);
+        let mut note = use_state(|| None::<SaveNote>);
         let mut confirming = use_state(|| false);
         let mut menu_open = use_state(|| false);
+        let autosave = use_hook(|| Rc::new(RefCell::new(Autosave::new(&self.set, &draft.peek()))));
         let theme = use_theme();
 
-        // The draft with the text fields folded in, applied to the saved set.
-        let edited = {
-            let base = self.set.clone();
+        // The draft with the text fields folded in.
+        let current = move || {
+            let mut current = draft.peek().clone();
+            current.name = name.peek().clone();
+            current.profile = profile.peek().clone();
+            current
+        };
+        let edited = move || current().apply(&base.peek());
+
+        let save_now = {
+            let autosave = autosave.clone();
+            let on_save = self.on_save.clone();
             move || {
-                let mut current = draft.peek().clone();
-                current.name = name.peek().clone();
-                current.profile = profile.peek().clone();
-                current.apply(&base)
+                let current = current();
+                let base = base.peek().clone();
+                let unchanged = {
+                    let mut state = autosave.borrow_mut();
+                    state.generation += 1;
+                    state.typed = None;
+                    state.latest = current.clone();
+                    state.base = base.clone();
+                    state.saved == current
+                };
+                if unchanged {
+                    // A change back to what is saved needs no save.
+                    if note.peek().is_some() {
+                        note.set_if_modified(Some(SaveNote::Saved));
+                    }
+                    error.set_if_modified(None);
+                    return;
+                }
+                match current.apply(&base) {
+                    Err(e) => {
+                        error.set(Some(e));
+                        note.set_if_modified(None);
+                    }
+                    Ok(set) => match on_save.call(set) {
+                        Ok(()) => {
+                            autosave.borrow_mut().saved = current;
+                            error.set_if_modified(None);
+                            note.set_if_modified(Some(SaveNote::Saved));
+                        }
+                        Err(e) => note.set(Some(SaveNote::Failed(e))),
+                    },
+                }
             }
         };
+        // Other changes save at once. Their first run is at mount, before
+        // any change.
+        use_side_effect({
+            let mut save_now = save_now.clone();
+            let mut mounted = false;
+            move || {
+                let _ = draft.read();
+                if std::mem::replace(&mut mounted, true) {
+                    save_now();
+                }
+            }
+        });
+        // Typing is saved once it pauses for SAVE_DELAY. A key only notes
+        // the text, so typing costs nothing with a long set open.
+        use_side_effect({
+            let autosave = autosave.clone();
+            let save_now = save_now.clone();
+            let mut mounted = false;
+            move || {
+                let typed = (name.read().clone(), profile.read().clone());
+                if !std::mem::replace(&mut mounted, true) {
+                    return;
+                }
+                let generation = {
+                    let mut state = autosave.borrow_mut();
+                    state.generation += 1;
+                    state.typed = Some(typed);
+                    state.generation
+                };
+                note.set_if_modified(Some(SaveNote::Saving));
+                let autosave = autosave.clone();
+                let mut save_now = save_now.clone();
+                spawn(async move {
+                    timer(SAVE_DELAY).await;
+                    let current = autosave.borrow().generation == generation;
+                    if current {
+                        save_now();
+                    }
+                });
+            }
+        });
+        // Leaving the set while typing still saves what was typed.
+        use_drop({
+            let autosave = autosave.clone();
+            let on_save = self.on_save.clone();
+            move || {
+                let typed = autosave.borrow_mut().take_typed();
+                if let Some(set) = typed {
+                    let _ = on_save.call(set);
+                }
+            }
+        });
 
         let mut add_tab = move |raw: String| {
             if raw.trim().is_empty() {
                 return;
+            }
+            // A URL that does not parse leaves the draft untouched, so it
+            // does not set off a save.
+            if let Err(e) = draft::parse_url(&raw) {
+                return error.set(Some(e));
             }
             let added = draft.write().add_tab(&raw);
             match added {
@@ -94,20 +245,9 @@ impl Component for Editor {
             let raw = new_url.peek().clone();
             add_tab(raw);
         };
-        let mut save = {
-            let edited = edited.clone();
-            let on_save = self.on_save.clone();
-            move || match edited() {
-                Ok(set) => {
-                    error.set(None);
-                    on_save.call(set);
-                }
-                Err(e) => error.set(Some(e)),
-            }
-        };
-        let on_save = {
-            let mut save = save.clone();
-            move |_: Event<PressEventData>| save()
+        let on_retry = {
+            let mut save_now = save_now.clone();
+            move |_: Event<PressEventData>| save_now()
         };
         let open_with = {
             let on_open = self.on_open.clone();
@@ -133,17 +273,18 @@ impl Component for Editor {
 
         let on_delete = move |_: Event<PressEventData>| confirming.set(true);
         let on_keep = move |_: Event<PressEventData>| confirming.set(false);
-        // Ctrl+S saves and Ctrl+O opens; Esc backs out of a delete. The
-        // "Open in…" menu closes on Esc by itself.
+        // Ctrl+S saves without waiting for a pause and Ctrl+O opens; Esc
+        // backs out of a delete. The "Open in…" menu closes on Esc by itself.
         let on_shortcut = {
             let mut open_with = open_with.clone();
+            let mut save_now = save_now.clone();
             move |e: Event<KeyboardEventData>| {
                 if shortcuts::is_escape(&e) {
                     confirming.set_if_modified(false);
                     return;
                 }
                 match Shortcut::of(&e) {
-                    Some(Shortcut::Save) => save(),
+                    Some(Shortcut::Save) => save_now(),
                     Some(Shortcut::Open) => open_with(None),
                     _ => {}
                 }
@@ -232,8 +373,9 @@ impl Component for Editor {
                     .child(Menu::new().on_close(on_close_menu).children(open_in))
             }));
 
-        // While a delete waits for confirmation it takes the whole row, so
-        // nothing else can be pressed by mistake.
+        // The name and the set's actions share a row. While a delete waits
+        // for confirmation it takes the whole row, so nothing else can be
+        // pressed by mistake.
         let actions = rect()
             .horizontal()
             .width(Size::fill())
@@ -261,15 +403,17 @@ impl Component for Editor {
         } else {
             actions
                 .child(
+                    Input::new(name)
+                        .placeholder("Name")
+                        .width(Size::flex(1.))
+                        .on_pre_key_down(shortcuts::field_keys),
+                )
+                .child(SaveStatus { note })
+                .child(
                     TooltipContainer::new(Tooltip::new_text(Shortcut::Open.hint()))
                         .child(Button::new().filled().on_press(on_open).child("Open")),
                 )
                 .child(open_in_menu)
-                .child(
-                    TooltipContainer::new(Tooltip::new_text(Shortcut::Save.hint()))
-                        .child(Button::new().outline().on_press(on_save).child("Save")),
-                )
-                .child(rect().width(Size::flex(1.)))
                 .child(
                     Button::new()
                         .compact()
@@ -282,13 +426,17 @@ impl Component for Editor {
         let header = rect()
             .width(Size::fill())
             .spacing(GAP_SECTION)
+            // The failure sits with the row it is about. Hidden, it takes no
+            // room, so it cannot sit in the header's spaced list.
             .child(
-                Input::new(name)
-                    .placeholder("Name")
+                rect()
                     .width(Size::fill())
-                    .on_pre_key_down(shortcuts::field_keys),
+                    .child(actions)
+                    .child(SaveFailure {
+                        note,
+                        on_retry: on_retry.into(),
+                    }),
             )
-            .child(actions)
             .maybe_child(
                 error
                     .read()
@@ -377,6 +525,70 @@ impl Component for Editor {
 
     fn render_key(&self) -> DiffKey {
         self.key.clone().or(self.default_key())
+    }
+}
+
+/// Fits "Saving…" in the caption font.
+const SAVE_NOTE_WIDTH: f32 = 52.;
+
+/// "Saving…" or "Saved" beside the name. Its own component, so a key that
+/// starts a wait renders only this, not the editor.
+#[derive(PartialEq)]
+struct SaveStatus {
+    note: State<Option<SaveNote>>,
+}
+
+impl Component for SaveStatus {
+    fn render(&self) -> impl IntoElement {
+        let text = match *self.note.read() {
+            Some(SaveNote::Saving) => "Saving…",
+            Some(SaveNote::Saved) => "Saved",
+            _ => "",
+        };
+        let secondary = use_theme().read().colors.text_secondary;
+        // A fixed width, so the note changing does not move the row.
+        label()
+            .width(Size::px(SAVE_NOTE_WIDTH))
+            .text_align(TextAlign::End)
+            .caption()
+            .color(secondary)
+            .text(text)
+    }
+}
+
+/// Why the last change could not be saved, with a way to try again.
+#[derive(PartialEq)]
+struct SaveFailure {
+    note: State<Option<SaveNote>>,
+    on_retry: EventHandler<Event<PressEventData>>,
+}
+
+impl Component for SaveFailure {
+    fn render(&self) -> impl IntoElement {
+        let error = use_theme().read().colors.error;
+        let Some(SaveNote::Failed(e)) = self.note.read().clone() else {
+            return rect().into_element();
+        };
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .padding((GAP_SECTION, 0., 0., 0.))
+            .spacing(GAP)
+            .child(
+                label()
+                    .width(Size::flex(1.))
+                    .color(error)
+                    .text(format!("Could not save: {e}")),
+            )
+            .child(
+                Button::new()
+                    .outline()
+                    .on_press(self.on_retry.clone())
+                    .child("Retry"),
+            )
+            .into_element()
     }
 }
 

@@ -235,16 +235,16 @@ impl App for QuiverApp {
                 )))),
             }
         };
+        // The editor saves every change itself and says how it went, so a
+        // save leaves the status line alone.
         let on_save = {
             let backend = self.backend.clone();
-            EventHandler::new(move |set: TabSet| match backend.save(&set) {
-                Ok(saved) => {
-                    status.set(Some(Status::Info(format!("Saved {}", saved.name))));
-                    if let Some(slot) = sets.write().iter_mut().find(|s| s.id == saved.id) {
-                        *slot = saved;
-                    }
+            Callback::new(move |set: TabSet| {
+                let saved = backend.save(&set)?;
+                if let Some(slot) = sets.write().iter_mut().find(|s| s.id == saved.id) {
+                    *slot = saved;
                 }
-                Err(e) => status.set(Some(Status::Error(format!("Could not save: {e}")))),
+                Ok(())
             })
         };
         let on_delete = {
@@ -733,7 +733,7 @@ mod tests {
         saved: RefCell<Vec<TabSet>>,
         opened: RefCell<Vec<TabSet>>,
         deleted: RefCell<Vec<Uuid>>,
-        save_error: Option<String>,
+        save_error: RefCell<Option<String>>,
         delete_error: Option<String>,
         windows: Result<Vec<Window>, CaptureError>,
         sync: RefCell<SyncState>,
@@ -795,7 +795,7 @@ mod tests {
                 saved: RefCell::default(),
                 opened: RefCell::default(),
                 deleted: RefCell::default(),
-                save_error: None,
+                save_error: RefCell::default(),
                 delete_error: None,
                 windows: Ok(vec![]),
                 sync: RefCell::new(SyncState {
@@ -853,8 +853,8 @@ mod tests {
         }
 
         fn save(&self, set: &TabSet) -> Result<TabSet, String> {
-            if let Some(error) = &self.save_error {
-                return Err(error.clone());
+            if let Some(error) = self.save_error.borrow().clone() {
+                return Err(error);
             }
             self.saved.borrow_mut().push(set.clone());
             Ok(set.clone())
@@ -1070,6 +1070,11 @@ mod tests {
         runner.poll_n(Duration::from_millis(1), 3);
     }
 
+    /// Waits until a pause in typing has been saved.
+    fn settle(runner: &mut TestingRunner) {
+        runner.poll(Duration::from_millis(50), Duration::from_millis(800));
+    }
+
     fn submit(runner: &mut TestingRunner) {
         runner.press_key(Key::Named(NamedKey::Enter));
         runner.poll_n(Duration::from_millis(1), 3);
@@ -1133,7 +1138,7 @@ mod tests {
         click(&mut runner, "Firefox");
         type_into(&mut runner, "Add a URL", 0, 0, "c.example");
         submit(&mut runner);
-        click(&mut runner, "Save");
+        settle(&mut runner);
 
         let saved = last_saved(&backend);
         assert_eq!(saved.name, "Jobs");
@@ -1142,8 +1147,104 @@ mod tests {
         assert_eq!(saved.target.profile.as_deref(), Some("Work"));
         assert_eq!(saved.tabs.len(), 3);
         assert_eq!(saved.tabs[2].url.as_str(), "https://c.example/");
-        assert!(has_text(&runner, "Saved Jobs"));
         assert!(has_text(&runner, "3 tabs"), "list follows the save");
+    }
+
+    #[test]
+    fn a_change_saves_without_a_save_button() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "Work");
+
+        assert!(!has_text(&runner, "Save"));
+        click(&mut runner, "Blue");
+
+        let saved = last_saved(&backend);
+        assert_eq!(saved.color.as_deref(), Some(crate::palette::SWATCHES[4].1));
+        assert!(has_text(&runner, "Saved"));
+    }
+
+    #[test]
+    fn opening_a_set_saves_nothing() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "Work");
+        settle(&mut runner);
+
+        assert!(backend.saved.borrow().is_empty());
+        assert!(!has_text(&runner, "Saved"));
+    }
+
+    #[test]
+    fn typing_a_name_saves_once_after_a_pause() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "Work");
+
+        type_into(&mut runner, "Work", 1, 4, "Jobs");
+
+        assert!(backend.saved.borrow().is_empty(), "not on every key");
+        assert!(has_text(&runner, "Saving…"));
+        settle(&mut runner);
+        let names: Vec<_> = backend
+            .saved
+            .borrow()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        assert_eq!(names, ["Jobs"]);
+        assert!(has_text(&runner, "Saved"));
+    }
+
+    #[test]
+    fn leaving_a_set_saves_a_name_still_being_typed() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "Work");
+        type_into(&mut runner, "Work", 1, 4, "Jobs");
+
+        click(&mut runner, "Reading");
+
+        assert_eq!(last_saved(&backend).name, "Jobs");
+    }
+
+    #[test]
+    fn an_empty_name_is_not_saved() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "Work");
+
+        type_into(&mut runner, "Work", 1, 4, "");
+        settle(&mut runner);
+
+        assert!(backend.saved.borrow().is_empty());
+        assert!(has_text(&runner, "Name cannot be empty"));
+    }
+
+    #[test]
+    fn the_name_shares_a_row_with_open_and_delete() {
+        let (mut runner, _) = launch();
+        click(&mut runner, "Work");
+
+        // The name field shows "Work" right of the sidebar.
+        let names: Vec<f64> = runner.find_many(|node, element| {
+            let paragraph = Paragraph::try_downcast(element)?;
+            let shown: String = paragraph.spans.iter().map(|s| s.text.as_ref()).collect();
+            let area = node.layout().area;
+            (shown == "Work" && area.min_x() > 260.).then(|| area.center().y as f64)
+        });
+        let name_y = names[0];
+        let open = input_or_label(&runner, "Open").1;
+        let delete = input_or_label(&runner, "Delete").1;
+        assert!(
+            (open - name_y).abs() < 4.,
+            "Open at {open}, name at {name_y}"
+        );
+        assert!(
+            (delete - name_y).abs() < 4.,
+            "Delete at {delete}, name at {name_y}"
+        );
+        // Nothing hidden takes room between the name row and the colours.
+        let colour = input_or_label(&runner, "Colour").1;
+        assert!(
+            colour - name_y < 50.,
+            "Colour at {colour}, name at {name_y}"
+        );
     }
 
     #[test]
@@ -1153,7 +1254,6 @@ mod tests {
 
         click_icon(&mut runner, "Move down", 0);
         click_icon(&mut runner, "Remove tab", 1);
-        click(&mut runner, "Save");
 
         let urls: Vec<_> = last_saved(&backend)
             .tabs
@@ -1170,7 +1270,6 @@ mod tests {
 
         type_into(&mut runner, "Add a URL", 0, 0, "c.example");
         click(&mut runner, "Add");
-        click(&mut runner, "Save");
 
         let saved = last_saved(&backend);
         assert_eq!(saved.tabs.len(), 3);
@@ -1190,8 +1289,7 @@ mod tests {
             "{:?}",
             texts(&runner)
         );
-        click(&mut runner, "Save");
-        assert_eq!(last_saved(&backend).tabs.len(), 2);
+        assert!(backend.saved.borrow().is_empty(), "nothing to save");
     }
 
     #[test]
@@ -1287,7 +1385,6 @@ mod tests {
         hover_nothing(&mut runner);
 
         assert_eq!(look_of(&runner, "Open").0, Some(crate::theme::ACCENT));
-        assert_ne!(look_of(&runner, "Save").0, Some(crate::theme::ACCENT));
         assert!(has_text(&runner, "Open in…"));
     }
 
@@ -1315,7 +1412,6 @@ mod tests {
 
         assert_eq!(look_of(&runner, "Firefox").0, Some(crate::theme::ACCENT));
         assert_ne!(look_of(&runner, "Zen").0, Some(crate::theme::ACCENT));
-        click(&mut runner, "Save");
         assert_eq!(
             last_saved(&backend).target.browser,
             Some(BrowserKind::Firefox)
@@ -1384,16 +1480,24 @@ mod tests {
     }
 
     #[test]
-    fn shows_save_errors() {
-        let (mut runner, _) = launch_with(FakeBackend {
-            save_error: Some("disk full".into()),
+    fn a_failed_save_keeps_the_change_until_a_retry_saves_it() {
+        let (mut runner, backend) = launch_with(FakeBackend {
+            save_error: RefCell::new(Some("disk full".into())),
             ..FakeBackend::default()
         });
         click(&mut runner, "Work");
 
-        click(&mut runner, "Save");
+        click(&mut runner, "Blue");
 
         assert!(has_text(&runner, "Could not save: disk full"));
+        assert!(!has_text(&runner, "Saved"));
+        backend.save_error.replace(None);
+        click(&mut runner, "Retry");
+
+        let saved = last_saved(&backend);
+        assert_eq!(saved.color.as_deref(), Some(crate::palette::SWATCHES[4].1));
+        assert!(!has_text(&runner, "Could not save: disk full"));
+        assert!(has_text(&runner, "Saved"));
     }
 
     fn window(title: &str, urls: &[&str], focused: bool) -> Window {
@@ -1684,7 +1788,7 @@ mod tests {
         sets[1].tabs.clear();
 
         sync_brings(&mut runner, &backend, sets);
-        click(&mut runner, "Save");
+        settle(&mut runner);
 
         let saved = last_saved(&backend);
         assert_eq!(saved.name, "Job", "the typed name is kept");
@@ -2593,8 +2697,14 @@ mod tests {
 
         press_ctrl(&mut runner, "s");
 
-        assert_eq!(last_saved(&backend).name, "Jobs");
-        assert!(has_text(&runner, "Saved Jobs"));
+        assert_eq!(last_saved(&backend).name, "Jobs", "saved without waiting");
+        assert!(has_text(&runner, "Saved"));
+        settle(&mut runner);
+        assert_eq!(
+            backend.saved.borrow().len(),
+            1,
+            "the pause saves nothing more"
+        );
     }
 
     #[test]
@@ -2666,14 +2776,10 @@ mod tests {
         let (mut runner, _) = launch();
         click(&mut runner, "Work");
 
-        for (button, shortcut) in [("Save", "Ctrl+S"), ("Open", "Ctrl+O")] {
-            let center = input_or_label(&runner, button);
-            runner.move_cursor(center);
-            runner.poll(Duration::from_millis(50), Duration::from_millis(700));
-
-            assert!(has_text(&runner, shortcut), "{shortcut} on {button}");
-            hover_nothing(&mut runner);
-        }
+        runner.move_cursor(input_or_label(&runner, "Open"));
+        runner.poll(Duration::from_millis(50), Duration::from_millis(700));
+        assert!(has_text(&runner, "Ctrl+O"), "Ctrl+O on Open");
+        hover_nothing(&mut runner);
 
         runner.move_cursor(icons(&runner, "New set")[0].0);
         runner.poll(Duration::from_millis(50), Duration::from_millis(700));
