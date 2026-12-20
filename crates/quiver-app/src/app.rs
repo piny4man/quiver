@@ -14,6 +14,7 @@ use crate::desktop;
 use crate::editor::Editor;
 use crate::layout::{GAP, GAP_LARGE, GAP_SMALL, PAGE_PADDING, PANEL_PADDING};
 use crate::palette;
+use crate::shortcuts::{self, Shortcut};
 use crate::sync::SyncPanel;
 use crate::sync_indicator::SyncIndicator;
 use crate::theme::quiver_theme;
@@ -70,6 +71,8 @@ impl App for QuiverApp {
         let mut sets = use_state(|| self.sets.clone());
         let mut pane = use_state(|| Pane::Empty);
         let mut status = use_state(|| None::<Status>);
+        let mut filter = use_state(String::new);
+        let search = use_a11y();
         // Reload the list when sync brings in sets from another device. An
         // open editor keeps its draft: it is keyed by set id.
         use_future({
@@ -102,10 +105,20 @@ impl App for QuiverApp {
                 })
                 .collect::<Vec<_>>()
         });
+        // The rows the filter lets through: a name containing it, any case.
+        let visible = use_memo(move || {
+            let needle = filter.read().trim().to_lowercase();
+            summaries
+                .read()
+                .iter()
+                .filter(|set| set.name.to_lowercase().contains(&needle))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
 
-        let on_new = {
+        let create = {
             let backend = self.backend.clone();
-            move |_: Event<PressEventData>| {
+            move || {
                 let name = next_new_name(&sets.peek());
                 match backend.create(&name, vec![]) {
                     Ok(set) => {
@@ -118,6 +131,10 @@ impl App for QuiverApp {
                     }
                 }
             }
+        };
+        let on_new = {
+            let mut create = create.clone();
+            move |_: Event<PressEventData>| create()
         };
         // Saves a captured window as a new set named after it, and selects it.
         let save_window = {
@@ -175,6 +192,34 @@ impl App for QuiverApp {
             }
         };
         let on_cancel_capture = move |_: Event<PressEventData>| pane.set(Pane::Empty);
+        // Enter in the filter opens the first set it lets through.
+        let on_search_submit = move |_: String| {
+            let first = visible.peek().first().map(|set| set.id);
+            if let Some(id) = first {
+                pane.set(Pane::Set(id));
+            }
+        };
+        // Ctrl+N and Ctrl+F; Esc empties the focused filter or stops picking
+        // a window. The editor handles its own shortcuts.
+        let on_shortcut = {
+            let mut create = create.clone();
+            move |e: Event<KeyboardEventData>| {
+                if shortcuts::is_escape(&e) {
+                    if search.is_focused() {
+                        filter.set(String::new());
+                    }
+                    if matches!(*pane.peek(), Pane::Picking(_)) {
+                        pane.set(Pane::Empty);
+                    }
+                    return;
+                }
+                match Shortcut::of(&e) {
+                    Some(Shortcut::NewSet) => create(),
+                    Some(Shortcut::Search) => search.request_focus(),
+                    _ => {}
+                }
+            }
+        };
         let mut on_sync = {
             let backend = self.backend.clone();
             move |()| match backend.sync_state() {
@@ -238,42 +283,34 @@ impl App for QuiverApp {
             _ => None,
         };
 
-        let rows = summaries.read().clone().into_iter().map(|set| {
-            let id = set.id;
-            let is_selected = current == Some(id);
-            // The selected row sits on the accent; grey would not read there.
-            let caption = if is_selected {
-                colors.text_inverse
-            } else {
-                colors.text_secondary
-            };
-            let on_select = move |_: Event<PressEventData>| pane.set(Pane::Set(id));
-            let row = Button::new().key(id).expanded().on_press(on_select).child(
-                rect()
-                    .horizontal()
-                    .width(Size::fill())
-                    .content(Content::Flex)
-                    .cross_align(Alignment::Center)
-                    .spacing(GAP)
-                    .child(palette::dot(set.color.as_deref(), colors.border))
-                    .child(
-                        rect()
-                            .width(Size::flex(1.))
-                            .child(
-                                label()
-                                    .width(Size::fill())
-                                    .max_lines(1)
-                                    .text_overflow(TextOverflow::Ellipsis)
-                                    .text(set.name),
-                            )
-                            .child(label().caption().color(caption).text(tab_count(set.tabs))),
-                    ),
-            );
-            if is_selected {
-                row.filled()
-            } else {
-                row.flat()
-            }
+        let matches = visible.read().len();
+        // Only the rows on screen are built, filtered or not.
+        let set_list = VirtualScrollView::new_with_data(
+            (
+                visible,
+                current,
+                pane,
+                (colors.text_inverse, colors.text_secondary, colors.border),
+            ),
+            |item, (visible, current, pane, colors)| {
+                let visible = visible.read();
+                let Some(set) = visible.get(item.index) else {
+                    return rect().into_element();
+                };
+                set_row(set, *current == Some(set.id), *pane, *colors)
+            },
+        )
+        .length(matches)
+        .item_size(SET_ROW_HEIGHT + GAP_SMALL)
+        .width(Size::fill())
+        .height(Size::flex(1.));
+        let no_match = (matches == 0 && !sets.read().is_empty()).then(|| {
+            label()
+                .width(Size::fill())
+                .height(Size::flex(1.))
+                .text_align(TextAlign::Center)
+                .color(colors.text_secondary)
+                .text("No set matches")
         });
         let capturing = matches!(shown, Pane::Capturing);
         let on_dismiss = move |_: Event<PressEventData>| status.set(None);
@@ -448,6 +485,7 @@ impl App for QuiverApp {
             .expanded()
             .horizontal()
             .content(Content::Flex)
+            .on_global_key_down(on_shortcut)
             .theme_background()
             .theme_color()
             .child(
@@ -459,11 +497,13 @@ impl App for QuiverApp {
                     .spacing(GAP)
                     .background(colors.surface_primary)
                     .child(
-                        Button::new()
-                            .filled()
-                            .expanded()
-                            .on_press(on_new)
-                            .child("New set"),
+                        TooltipContainer::new(Tooltip::new_text(Shortcut::NewSet.hint())).child(
+                            Button::new()
+                                .filled()
+                                .expanded()
+                                .on_press(on_new)
+                                .child("New set"),
+                        ),
                     )
                     .child(
                         Button::new()
@@ -474,11 +514,15 @@ impl App for QuiverApp {
                             .child("Capture window"),
                     )
                     .child(
-                        ScrollView::new()
-                            .height(Size::flex(1.))
-                            .spacing(GAP_SMALL)
-                            .children(rows),
+                        Input::new(filter)
+                            .a11y_id(search)
+                            .placeholder(SEARCH_HINT)
+                            .width(Size::fill())
+                            .on_pre_key_down(shortcuts::field_keys)
+                            .on_submit(on_search_submit),
                     )
+                    .maybe_child(no_match)
+                    .maybe_child((matches > 0).then_some(set_list))
                     .child(SyncIndicator::new(EventHandler::new({
                         let mut on_sync = on_sync.clone();
                         move |()| on_sync(())
@@ -505,6 +549,60 @@ impl App for QuiverApp {
                     ),
             )
     }
+}
+
+/// What the empty filter shows, with its shortcut.
+const SEARCH_HINT: &str = "Search sets (Ctrl+F)";
+
+/// Height of one set row, without the gap under it; the virtual list
+/// needs it fixed.
+const SET_ROW_HEIGHT: f32 = 56.;
+
+/// One sidebar row: the set's colour, name and tab count. Pressing it
+/// selects the set.
+fn set_row(
+    set: &SetSummary,
+    is_selected: bool,
+    mut pane: State<Pane>,
+    (inverse, secondary, border): (Color, Color, Color),
+) -> Element {
+    let id = set.id;
+    // The selected row sits on the accent; grey would not read there.
+    let caption = if is_selected { inverse } else { secondary };
+    let on_select = move |_: Event<PressEventData>| pane.set(Pane::Set(id));
+    let row = Button::new().expanded().on_press(on_select).child(
+        rect()
+            .horizontal()
+            .width(Size::fill())
+            .content(Content::Flex)
+            .cross_align(Alignment::Center)
+            .spacing(GAP)
+            .child(palette::dot(set.color.as_deref(), border))
+            .child(
+                rect()
+                    .width(Size::flex(1.))
+                    .child(
+                        label()
+                            .width(Size::fill())
+                            .max_lines(1)
+                            .text_overflow(TextOverflow::Ellipsis)
+                            .text(set.name.clone()),
+                    )
+                    .child(label().caption().color(caption).text(tab_count(set.tabs))),
+            ),
+    );
+    let row = if is_selected {
+        row.filled()
+    } else {
+        row.flat()
+    };
+    rect()
+        .key(id)
+        .width(Size::fill())
+        .height(Size::px(SET_ROW_HEIGHT + GAP_SMALL))
+        .padding((0., 0., GAP_SMALL, 0.))
+        .child(row)
+        .into_element()
 }
 
 /// "New set", then "New set 2", "New set 3", … skipping names in use.
@@ -2282,5 +2380,220 @@ mod tests {
                 == 1,
             "the 20-tab set is open"
         );
+    }
+
+    /// Presses `Ctrl` with the character `key`, the way a shortcut arrives.
+    fn press_ctrl(runner: &mut TestingRunner, key: &str) {
+        runner.send_event(PlatformEvent::Keyboard {
+            name: KeyboardEventName::KeyDown,
+            key: Key::Character(key.into()),
+            code: Code::Unidentified,
+            modifiers: Modifiers::CONTROL,
+        });
+        runner.sync_and_update();
+        runner.poll_n(Duration::from_millis(1), 3);
+    }
+
+    fn press_escape(runner: &mut TestingRunner) {
+        runner.press_key(Key::Named(NamedKey::Escape));
+        runner.poll_n(Duration::from_millis(1), 3);
+    }
+
+    /// `count` empty sets named "Set 0", "Set 1", …
+    fn many_sets(count: usize) -> Vec<TabSet> {
+        (0..count)
+            .map(|i| set(&format!("Set {i}"), &[], LaunchTarget::default()))
+            .collect()
+    }
+
+    /// How many set rows the sidebar has built.
+    fn set_rows(runner: &TestingRunner) -> usize {
+        texts(runner)
+            .iter()
+            .filter(|t| t.starts_with("Set "))
+            .count()
+    }
+
+    #[test]
+    fn the_filter_narrows_the_sets_by_name_ignoring_case() {
+        let (mut runner, _) = launch();
+
+        type_into(&mut runner, SEARCH_HINT, 0, 0, "wOR");
+
+        assert!(in_sidebar(&runner, "Work"));
+        assert!(!has_text(&runner, "Reading"));
+    }
+
+    #[test]
+    fn a_filter_with_no_match_says_so() {
+        let (mut runner, _) = launch();
+
+        type_into(&mut runner, SEARCH_HINT, 0, 0, "zzz");
+
+        assert!(has_text(&runner, "No set matches"));
+        assert!(!has_text(&runner, "Work"));
+    }
+
+    #[test]
+    fn a_long_list_of_sets_mounts_only_the_visible_rows_while_filtering() {
+        let (mut runner, _) = launch_sets(FakeBackend::default(), many_sets(500));
+
+        let rows = set_rows(&runner);
+        assert!(rows > 0 && rows < 40, "{rows} of 500 rows mounted");
+
+        // "Set 1", "Set 10"…"Set 19", "Set 100"…"Set 199": 111 matches.
+        type_into(&mut runner, SEARCH_HINT, 0, 0, "set 1");
+        let rows = set_rows(&runner);
+        assert!(rows > 0 && rows < 40, "{rows} of 111 rows mounted");
+        assert!(!has_text(&runner, "Set 2"));
+    }
+
+    #[test]
+    fn enter_in_the_filter_selects_the_first_match() {
+        let (mut runner, _) = launch();
+
+        type_into(&mut runner, SEARCH_HINT, 0, 0, "rea");
+        submit(&mut runner);
+
+        assert!(has_text(&runner, "https://r.example/"));
+    }
+
+    #[test]
+    fn escape_in_the_filter_clears_it() {
+        let (mut runner, _) = launch();
+        type_into(&mut runner, SEARCH_HINT, 0, 0, "wor");
+
+        press_escape(&mut runner);
+
+        assert!(has_text(&runner, "Reading"));
+        assert!(has_text(&runner, SEARCH_HINT), "the field is empty again");
+    }
+
+    #[test]
+    fn ctrl_n_creates_and_selects_a_new_set() {
+        let (mut runner, backend) = launch();
+
+        press_ctrl(&mut runner, "n");
+
+        assert_eq!(backend.created.borrow().len(), 1);
+        input_showing(&runner, "New set");
+    }
+
+    #[test]
+    fn ctrl_f_focuses_the_filter() {
+        let (mut runner, _) = launch();
+
+        press_ctrl(&mut runner, "f");
+        runner.write_text("wor");
+        runner.poll_n(Duration::from_millis(1), 3);
+
+        assert!(!has_text(&runner, "Reading"));
+    }
+
+    #[test]
+    fn ctrl_s_saves_the_open_set() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "Work");
+        type_into(&mut runner, "Work", 1, 4, "Jobs");
+
+        press_ctrl(&mut runner, "s");
+
+        assert_eq!(last_saved(&backend).name, "Jobs");
+        assert!(has_text(&runner, "Saved Jobs"));
+    }
+
+    #[test]
+    fn ctrl_o_opens_the_selected_set() {
+        let (mut runner, backend) = launch();
+        click(&mut runner, "Work");
+
+        press_ctrl(&mut runner, "o");
+
+        assert_eq!(backend.opened.borrow().len(), 1);
+        assert!(has_text(&runner, "Opened Work in zen"));
+    }
+
+    #[test]
+    fn shortcuts_for_a_set_do_nothing_without_one() {
+        let (mut runner, backend) = launch();
+
+        press_ctrl(&mut runner, "s");
+        press_ctrl(&mut runner, "o");
+
+        assert!(backend.saved.borrow().is_empty());
+        assert!(backend.opened.borrow().is_empty());
+    }
+
+    #[test]
+    fn escape_cancels_a_delete() {
+        let (mut runner, _) = launch();
+        click(&mut runner, "Work");
+        click(&mut runner, "Delete");
+        assert!(has_text(&runner, "Confirm delete"));
+
+        press_escape(&mut runner);
+
+        assert!(!has_text(&runner, "Confirm delete"));
+        assert!(has_text(&runner, "Delete"));
+        assert!(in_sidebar(&runner, "Work"), "nothing was deleted");
+    }
+
+    #[test]
+    fn escape_closes_the_open_in_menu() {
+        let (mut runner, _) = launch();
+        click(&mut runner, "Work");
+        click(&mut runner, "Open in…");
+        let chips = texts(&runner).iter().filter(|t| *t == "Brave").count();
+
+        press_escape(&mut runner);
+
+        let left = texts(&runner).iter().filter(|t| *t == "Brave").count();
+        assert_eq!(left, chips - 1, "only the browser chip is left");
+    }
+
+    #[test]
+    fn escape_cancels_picking_a_window() {
+        let (mut runner, backend) = launch_capturing(Ok(vec![
+            window("Docs", &["https://d.example/"], false),
+            window("News", &["https://n.example/"], true),
+        ]));
+        click(&mut runner, "Capture window");
+        assert!(has_text(&runner, "Pick a window to save as a set"));
+
+        press_escape(&mut runner);
+
+        assert!(!has_text(&runner, "Pick a window to save as a set"));
+        assert!(backend.created.borrow().is_empty());
+    }
+
+    #[test]
+    fn hovering_a_button_shows_its_shortcut() {
+        let (mut runner, _) = launch();
+        click(&mut runner, "Work");
+
+        for (button, shortcut) in [
+            ("New set", "Ctrl+N"),
+            ("Save", "Ctrl+S"),
+            ("Open", "Ctrl+O"),
+        ] {
+            let center = input_or_label(&runner, button);
+            runner.move_cursor(center);
+            runner.poll(Duration::from_millis(50), Duration::from_millis(700));
+
+            assert!(has_text(&runner, shortcut), "{shortcut} on {button}");
+            hover_nothing(&mut runner);
+        }
+    }
+
+    /// Centre of the first label showing `text`.
+    fn input_or_label(runner: &TestingRunner, text: &str) -> (f64, f64) {
+        let centers = runner.find_many(|node, element| {
+            let label = Label::try_downcast(element)?;
+            (label.text == text).then(|| node.layout().area.center())
+        });
+        let center = centers
+            .first()
+            .unwrap_or_else(|| panic!("no {text:?} in {:?}", texts(runner)));
+        (center.x as f64, center.y as f64)
     }
 }

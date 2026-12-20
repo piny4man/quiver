@@ -9,6 +9,7 @@ mod editor;
 mod icons;
 mod layout;
 mod palette;
+mod shortcuts;
 mod sync;
 mod sync_indicator;
 mod theme;

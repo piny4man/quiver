@@ -263,6 +263,7 @@ impl Component for DevicesSection {
                             Input::new(ticket)
                                 .placeholder("Paste a ticket from the other device")
                                 .width(Size::fill())
+                                .on_pre_key_down(crate::shortcuts::field_keys)
                                 .on_submit(pair),
                         ),
                     )
@@ -402,6 +403,7 @@ impl Component for DeviceRow {
                         Input::new(draft)
                             .placeholder("Device name")
                             .width(Size::fill())
+                            .on_pre_key_down(crate::shortcuts::field_keys)
                             .on_submit(rename),
                     ),
                 )

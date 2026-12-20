@@ -200,7 +200,8 @@ impl Component for SyncPanel {
                     Input::new(token)
                         .mode(InputMode::Hidden('•'))
                         .placeholder("Relay token")
-                        .width(Size::fill()),
+                        .width(Size::fill())
+                        .on_pre_key_down(crate::shortcuts::field_keys),
                 ))
                 .child(
                     rect()
@@ -301,6 +302,7 @@ impl Component for SyncPanel {
                     Input::new(relay)
                         .placeholder("https://relay.example.com")
                         .width(Size::fill())
+                        .on_pre_key_down(crate::shortcuts::field_keys)
                         .on_submit(on_relay_submit),
                 ))
                 .child(token_row)

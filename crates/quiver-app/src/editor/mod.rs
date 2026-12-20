@@ -8,6 +8,7 @@ use quiver_core::{BrowserKind, TabSet};
 use crate::icons::{Icon, IconButton};
 use crate::layout::{GAP, GAP_SECTION, GAP_SMALL, GAP_TIGHT, LABEL_WIDTH, PAGE_PADDING, field_row};
 use crate::palette::{self, SWATCHES};
+use crate::shortcuts::{self, Shortcut};
 use draft::{Draft, DraftTab};
 
 /// Browsers offered as a default and in "Open in…".
@@ -93,16 +94,20 @@ impl Component for Editor {
             let raw = new_url.peek().clone();
             add_tab(raw);
         };
-        let on_save = {
+        let mut save = {
             let edited = edited.clone();
             let on_save = self.on_save.clone();
-            move |_: Event<PressEventData>| match edited() {
+            move || match edited() {
                 Ok(set) => {
                     error.set(None);
                     on_save.call(set);
                 }
                 Err(e) => error.set(Some(e)),
             }
+        };
+        let on_save = {
+            let mut save = save.clone();
+            move |_: Event<PressEventData>| save()
         };
         let open_with = {
             let on_open = self.on_open.clone();
@@ -128,6 +133,22 @@ impl Component for Editor {
 
         let on_delete = move |_: Event<PressEventData>| confirming.set(true);
         let on_keep = move |_: Event<PressEventData>| confirming.set(false);
+        // Ctrl+S saves and Ctrl+O opens; Esc backs out of a delete. The
+        // "Open in…" menu closes on Esc by itself.
+        let on_shortcut = {
+            let mut open_with = open_with.clone();
+            move |e: Event<KeyboardEventData>| {
+                if shortcuts::is_escape(&e) {
+                    confirming.set_if_modified(false);
+                    return;
+                }
+                match Shortcut::of(&e) {
+                    Some(Shortcut::Save) => save(),
+                    Some(Shortcut::Open) => open_with(None),
+                    _ => {}
+                }
+            }
+        };
         let on_confirm_delete = {
             let on_delete = self.on_delete.clone();
             let set = self.set.clone();
@@ -233,12 +254,21 @@ impl Component for Editor {
                         .on_press(on_confirm_delete)
                         .child("Confirm delete"),
                 )
-                .child(Button::new().outline().on_press(on_keep).child("Keep"))
+                .child(
+                    TooltipContainer::new(Tooltip::new_text("Esc"))
+                        .child(Button::new().outline().on_press(on_keep).child("Keep")),
+                )
         } else {
             actions
-                .child(Button::new().filled().on_press(on_open).child("Open"))
+                .child(
+                    TooltipContainer::new(Tooltip::new_text(Shortcut::Open.hint()))
+                        .child(Button::new().filled().on_press(on_open).child("Open")),
+                )
                 .child(open_in_menu)
-                .child(Button::new().outline().on_press(on_save).child("Save"))
+                .child(
+                    TooltipContainer::new(Tooltip::new_text(Shortcut::Save.hint()))
+                        .child(Button::new().outline().on_press(on_save).child("Save")),
+                )
                 .child(rect().width(Size::flex(1.)))
                 .child(
                     Button::new()
@@ -252,7 +282,12 @@ impl Component for Editor {
         let header = rect()
             .width(Size::fill())
             .spacing(GAP_SECTION)
-            .child(Input::new(name).placeholder("Name").width(Size::fill()))
+            .child(
+                Input::new(name)
+                    .placeholder("Name")
+                    .width(Size::fill())
+                    .on_pre_key_down(shortcuts::field_keys),
+            )
             .child(actions)
             .maybe_child(
                 error
@@ -285,7 +320,8 @@ impl Component for Editor {
                 colors.text_secondary,
                 Input::new(profile)
                     .placeholder("Optional")
-                    .width(Size::fill()),
+                    .width(Size::fill())
+                    .on_pre_key_down(shortcuts::field_keys),
             ))
             .child(
                 rect()
@@ -305,6 +341,7 @@ impl Component for Editor {
                         Input::new(new_url)
                             .placeholder("Add a URL")
                             .width(Size::flex(1.))
+                            .on_pre_key_down(shortcuts::field_keys)
                             .on_submit(add_tab),
                     )
                     .child(Button::new().on_press(on_add_press).child("Add")),
@@ -333,6 +370,7 @@ impl Component for Editor {
             .content(Content::Flex)
             .padding(PAGE_PADDING)
             .spacing(GAP_SECTION)
+            .on_global_key_down(on_shortcut)
             .child(header)
             .child(tabs)
     }
