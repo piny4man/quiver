@@ -281,6 +281,32 @@ fn unknown_brave_profile_is_rejected_without_launching() {
     fx.assert_no_calls();
 }
 
+/// The URL a `--data` page from the Zen plan sends its tab on to.
+fn redirect_target(data_url: &str) -> String {
+    let encoded = data_url
+        .strip_prefix("data:text/html;charset=utf-8,")
+        .expect("an HTML data: URL");
+    let mut bytes = Vec::new();
+    let mut rest = encoded.as_bytes();
+    while let [first, tail @ ..] = rest {
+        if *first == b'%' {
+            let hex = std::str::from_utf8(&tail[..2]).unwrap();
+            bytes.push(u8::from_str_radix(hex, 16).unwrap());
+            rest = &tail[2..];
+        } else {
+            bytes.push(*first);
+            rest = tail;
+        }
+    }
+    let html = String::from_utf8(bytes).unwrap();
+    let start = html.find("location.replace(").expect("a redirect") + "location.replace(".len();
+    let end = start + html[start..].find(')').unwrap();
+    serde_json::from_str(&html[start..end]).unwrap()
+}
+
+/// Zen hands each `--new-tab` URL to Little Zen, a pop-up window, when
+/// links from other apps are set to open there. `--data` skips that, so
+/// each other tab opens as a page that replaces itself with its URL.
 #[test]
 fn zen_opens_last_url_in_new_window_then_prepends_the_rest() {
     let fx = Fixture::new();
@@ -291,14 +317,12 @@ fn zen_opens_last_url_in_new_window_then_prepends_the_rest() {
     let used = launch(&fx.env, &default_target()).unwrap();
 
     assert_eq!(used.kind, BrowserKind::Zen);
-    assert_eq!(
-        fx.calls(3),
-        [
-            args(&["zen-bin", "--new-window", URLS[2]]),
-            args(&["zen-bin", "--new-tab", URLS[1]]),
-            args(&["zen-bin", "--new-tab", URLS[0]]),
-        ]
-    );
+    let calls = fx.calls(3);
+    assert_eq!(calls[0], args(&["zen-bin", "--new-window", URLS[2]]));
+    for (call, url) in calls[1..].iter().zip([URLS[1], URLS[0]]) {
+        assert_eq!(call[..2], args(&["zen-bin", "--data"]));
+        assert_eq!(redirect_target(&call[2]), url);
+    }
 }
 
 #[test]

@@ -68,9 +68,11 @@ pub fn plan(browser: &DetectedBrowser, profile: Option<&str>, urls: &[Url]) -> R
             }
             steps
         }
-        // Zen ignores extra URLs after `--new-window` and puts each
-        // `--new-tab` first, so: open the last URL in a new window, wait,
-        // then add the others last-to-first (docs/spikes/browser-cli.md).
+        // Zen ignores extra URLs after `--new-window` and puts each new tab
+        // first, so: open the last URL in a new window, wait, then add the
+        // others last-to-first (docs/spikes/browser-cli.md). Zen can send a
+        // `--new-tab` URL to Little Zen, a pop-up window, but not a `--data`
+        // one, so each other tab opens as a page that loads its URL.
         BrowserKind::Zen => {
             let (last, rest) = urls.split_last().expect("urls is not empty");
             let mut new_window = mozilla_profile.clone();
@@ -78,12 +80,12 @@ pub fn plan(browser: &DetectedBrowser, profile: Option<&str>, urls: &[Url]) -> R
             let mut steps = vec![with(&new_window, std::slice::from_ref(last))];
             if !rest.is_empty() {
                 steps.push(Step::WaitForNewWindow);
-                let mut new_tab = mozilla_profile;
-                new_tab.push("--new-tab".into());
+                let mut data = mozilla_profile;
+                data.push("--data".into());
                 steps.extend(
                     rest.iter()
                         .rev()
-                        .map(|url| with(&new_tab, std::slice::from_ref(url))),
+                        .map(|url| with(&data, &[redirect_page(url)])),
                 );
             }
             steps
@@ -94,4 +96,69 @@ pub fn plan(browser: &DetectedBrowser, profile: Option<&str>, urls: &[Url]) -> R
             .collect(),
     };
     Ok(Plan { steps })
+}
+
+/// A `data:` page that replaces itself with `url`, so the page leaves no
+/// entry in the tab's history.
+fn redirect_page(url: &str) -> String {
+    // Escaping `<` keeps a `</script>` in the URL from ending the script.
+    let target = serde_json::to_string(url)
+        .expect("a string always serializes")
+        .replace('<', "\\u003c");
+    let html = format!("<!doctype html><script>location.replace({target})</script>");
+    let mut page = String::from("data:text/html;charset=utf-8,");
+    for byte in html.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            page.push(char::from(byte));
+        } else {
+            page.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(page: &str) -> String {
+        let encoded = page.strip_prefix("data:text/html;charset=utf-8,").unwrap();
+        let mut bytes = Vec::new();
+        let mut rest = encoded.as_bytes();
+        while let [first, tail @ ..] = rest {
+            assert!(
+                first.is_ascii_alphanumeric() || b"-._~%".contains(first),
+                "{encoded}"
+            );
+            if *first == b'%' {
+                let hex = std::str::from_utf8(&tail[..2]).unwrap();
+                bytes.push(u8::from_str_radix(hex, 16).unwrap());
+                rest = &tail[2..];
+            } else {
+                bytes.push(*first);
+                rest = tail;
+            }
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn a_redirect_page_replaces_itself_with_the_url() {
+        let page = redirect_page("https://a.example/it's?q=1#top");
+
+        assert_eq!(
+            decode(&page),
+            r#"<!doctype html><script>location.replace("https://a.example/it's?q=1#top")</script>"#
+        );
+    }
+
+    #[test]
+    fn a_script_tag_in_the_url_cannot_end_the_redirect_script() {
+        let page = redirect_page("https://a.example/#</script><b>");
+
+        assert_eq!(
+            decode(&page),
+            r#"<!doctype html><script>location.replace("https://a.example/#\u003c/script>\u003cb>")</script>"#
+        );
+    }
 }
