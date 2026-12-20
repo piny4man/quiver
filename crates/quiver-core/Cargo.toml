@@ -2,6 +2,10 @@
 name = "quiver-core"
 version.workspace = true
 edition.workspace = true
+description = "Quiver core: tab set model and local SQLite store"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 chrono.workspace = true

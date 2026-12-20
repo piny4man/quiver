@@ -67,3 +67,7 @@ On Hyprland, Quiver waits until the new Zen window has focus before it adds the 
 ## Sync
 
 Sync is off by default, and with it off Quiver makes no network connections. To sync between your devices, run your own relay, enter it under **Sync settings**, and pair the devices. See [docs/self-host-relay.md](docs/self-host-relay.md).
+
+## License
+
+Quiver is free software under the [GNU General Public License v3.0 or later](LICENSE).

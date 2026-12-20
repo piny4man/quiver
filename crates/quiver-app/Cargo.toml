@@ -2,6 +2,10 @@
 name = "quiver-app"
 version.workspace = true
 edition.workspace = true
+description = "Desktop app for Quiver: save sets of browser tabs and open each set in one window"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [dependencies]
 chrono.workspace = true
