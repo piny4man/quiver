@@ -53,16 +53,14 @@ impl TokenStep {
 #[derive(PartialEq)]
 pub struct SyncPanel {
     state: SyncState,
-    on_close: EventHandler<()>,
     key: DiffKey,
 }
 
 impl SyncPanel {
-    /// `on_close` runs when the Close button is pressed.
-    pub fn new(state: SyncState, on_close: EventHandler<()>) -> Self {
+    /// The sync settings and the token as `state` holds them.
+    pub fn new(state: SyncState) -> Self {
         Self {
             state,
-            on_close,
             key: DiffKey::None,
         }
     }
@@ -285,25 +283,6 @@ impl Component for SyncPanel {
             .width(Size::fill())
             .padding(PAGE_PADDING)
             .spacing(GAP_SECTION)
-            .child(
-                rect()
-                    .width(Size::fill())
-                    .horizontal()
-                    .content(Content::Flex)
-                    .cross_align(Alignment::Center)
-                    .child(label().width(Size::flex(1.)).title().text("Sync"))
-                    .child(
-                        TooltipContainer::new(Tooltip::new_text("Esc")).child(
-                            Button::new()
-                                .flat()
-                                .on_press({
-                                    let on_close = self.on_close.clone();
-                                    move |_: Event<PressEventData>| on_close.call(())
-                                })
-                                .child("Close"),
-                        ),
-                    ),
-            )
             .map(no_keyring, |el, why| {
                 el.child(keyring_warning(&why, colors.warning, colors.text_secondary))
             })
