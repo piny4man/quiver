@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- The logo for 16 and 32 px: thicker strokes on the 16 px grid (8 units
+       a pixel), so each arrowhead stays its own colour. -->
+  <defs>
+    <clipPath id="tile"><rect x="8" y="8" width="112" height="112" rx="24"/></clipPath>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="#18181b"/>
+  <g clip-path="url(#tile)" fill="none" stroke-width="16" stroke-linecap="butt" stroke-linejoin="miter">
+    <circle cx="8" cy="120" r="28" fill="#ede6d6" stroke="none"/>
+    <path d="M24 80 H48 V104" stroke="#ff3d2e"/>
+    <path d="M32 56 H72 V96" stroke="#ffc400"/>
+    <path d="M40 32 H96 V88" stroke="#00d2ff"/>
+  </g>
+</svg>

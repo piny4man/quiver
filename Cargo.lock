@@ -5215,6 +5215,7 @@ dependencies = [
  "freya",
  "freya-testing",
  "hotpath",
+ "png",
  "quiver-core",
  "quiver-launch",
  "quiver-sync",

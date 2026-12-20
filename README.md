@@ -1,3 +1,5 @@
+<p align="center"><img src="crates/quiver-app/assets/icons/256.png" width="128" height="128" alt="Quiver logo"></p>
+
 # Quiver
 
 Quiver saves sets of browser tabs and opens each set in one new window of your default browser. It uses the browser's normal command line, with no extension.
