@@ -43,6 +43,9 @@ pub struct Window {
     pub tabs: Vec<TabEntry>,
 }
 
+/// The browsers [`capture`] can read, by name.
+pub const CAPTURE_BROWSERS: [&str; 3] = ["Firefox", "Zen", "Brave"];
+
 /// Reads the open windows of `target`'s browser and profile.
 ///
 /// Without a profile, reads the profile whose session was saved most

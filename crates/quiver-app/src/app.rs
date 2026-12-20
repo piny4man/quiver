@@ -6,10 +6,10 @@ use std::rc::Rc;
 
 use freya::prelude::*;
 use quiver_core::TabSet;
-use quiver_launch::Window;
+use quiver_launch::{CAPTURE_BROWSERS, Window};
 use uuid::Uuid;
 
-use crate::backend::{Backend, SyncState};
+use crate::backend::{Backend, CaptureError, SyncState};
 use crate::desktop;
 use crate::editor::Editor;
 use crate::palette;
@@ -34,6 +34,8 @@ enum Pane {
     Capturing,
     /// The windows to pick from while capturing.
     Picking(Vec<Window>),
+    /// Capture found no browser it can read: the default browser, if any.
+    NoBrowser(Option<String>),
     Set(Uuid),
     Sync(SyncState),
 }
@@ -159,6 +161,9 @@ impl App for QuiverApp {
                         }
                         Ok(mut windows) if windows.len() == 1 => save_window(windows.remove(0)),
                         Ok(windows) => pane.set(Pane::Picking(windows)),
+                        Err(CaptureError::Unsupported { browser }) => {
+                            pane.set(Pane::NoBrowser(browser))
+                        }
                         Err(e) => {
                             pane.set(Pane::Empty);
                             status.set(Some(Status::Error(format!("Could not capture: {e}"))));
@@ -353,6 +358,73 @@ impl App for QuiverApp {
             (Pane::Set(_), Some(set)) => Editor::new(set.clone(), on_save, on_open, on_delete)
                 .key(set.id)
                 .into_element(),
+            (Pane::NoBrowser(browser), _) => {
+                let found = match browser {
+                    Some(browser) => format!("Your default browser is {browser}"),
+                    None => "No default browser found".into(),
+                };
+                rect()
+                    .expanded()
+                    .center()
+                    .spacing(8.)
+                    .child(label().title().text(found))
+                    .child(label().text(format!(
+                        "Quiver can capture tabs from {}.",
+                        and_list(&CAPTURE_BROWSERS)
+                    )))
+                    .child(
+                        label()
+                            .color(colors.text_secondary)
+                            .text("Make one of them your default browser, then capture again."),
+                    )
+                    .into_element()
+            }
+            (Pane::Set(_) | Pane::Empty, _) if sets.read().is_empty() => {
+                let start = |button: Button, text: &'static str, caption: &'static str| {
+                    rect()
+                        .width(Size::px(200.))
+                        .cross_align(Alignment::Center)
+                        .spacing(6.)
+                        .child(button.child(text))
+                        .child(
+                            label()
+                                .caption()
+                                .text_align(TextAlign::Center)
+                                .color(colors.text_secondary)
+                                .text(caption),
+                        )
+                };
+                rect()
+                    .expanded()
+                    .center()
+                    .spacing(16.)
+                    .child(
+                        SvgViewer::new(desktop::SVG)
+                            .width(Size::px(96.))
+                            .height(Size::px(96.))
+                            .a11y_alt("Quiver"),
+                    )
+                    .child(label().title().text("Welcome to Quiver"))
+                    .child(label().color(colors.text_secondary).text(
+                        "A set is a named list of tabs you open together in one browser window.",
+                    ))
+                    .child(
+                        rect()
+                            .horizontal()
+                            .spacing(16.)
+                            .child(start(
+                                Button::new().filled().on_press(on_new.clone()),
+                                "New set",
+                                "Start empty and add links.",
+                            ))
+                            .child(start(
+                                Button::new().outline().on_press(on_capture.clone()),
+                                "Capture window",
+                                "Save the tabs of an open browser window.",
+                            )),
+                    )
+                    .into_element()
+            }
             (Pane::Set(_) | Pane::Empty, _) => rect()
                 .expanded()
                 .center()
@@ -449,6 +521,15 @@ fn free_name(sets: &[TabSet], base: &str) -> String {
         .expect("an unbounded sequence has a free name")
 }
 
+/// "a", "a and b", "a, b and c".
+fn and_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 fn tab_count(count: usize) -> String {
     match count {
         1 => "1 tab".into(),
@@ -475,7 +556,8 @@ mod tests {
     use std::pin::Pin;
 
     use crate::backend::{
-        CaptureFuture, Device, DeviceStatuses, KeyringToken, OpenFuture, PairFuture, RelayFuture,
+        CaptureError, CaptureFuture, Device, DeviceStatuses, KeyringToken, OpenFuture, PairFuture,
+        RelayFuture,
     };
 
     struct FakeBackend {
@@ -488,7 +570,7 @@ mod tests {
         deleted: RefCell<Vec<Uuid>>,
         save_error: Option<String>,
         delete_error: Option<String>,
-        windows: Result<Vec<Window>, String>,
+        windows: Result<Vec<Window>, CaptureError>,
         sync: RefCell<SyncState>,
         sync_error: Option<String>,
         /// Tokens written to the keyring, in order.
@@ -999,7 +1081,9 @@ mod tests {
         }
     }
 
-    fn launch_capturing(windows: Result<Vec<Window>, String>) -> (TestingRunner, Rc<FakeBackend>) {
+    fn launch_capturing(
+        windows: Result<Vec<Window>, CaptureError>,
+    ) -> (TestingRunner, Rc<FakeBackend>) {
         launch_with(FakeBackend {
             windows,
             ..FakeBackend::default()
@@ -1074,6 +1158,83 @@ mod tests {
     }
 
     #[test]
+    fn a_first_run_welcomes_and_explains_sets() {
+        let (runner, _) = launch_sets(FakeBackend::default(), vec![]);
+
+        let (x, _) = center_of(&runner, "Welcome to Quiver");
+        assert!(x > 260., "shown in the main pane, at x = {x}");
+        assert!(has_text(
+            &runner,
+            "A set is a named list of tabs you open together in one browser window."
+        ));
+        assert!(!has_text(&runner, "Select a set or create one"));
+    }
+
+    #[test]
+    fn with_sets_and_none_selected_the_short_empty_pane_shows() {
+        let (runner, _) = launch();
+
+        assert!(has_text(&runner, "Select a set or create one"));
+        assert!(!has_text(&runner, "Welcome to Quiver"));
+    }
+
+    #[test]
+    fn the_welcome_starts_a_new_set() {
+        let (mut runner, backend) = launch_sets(FakeBackend::default(), vec![]);
+
+        // The first "New set" is the sidebar's; the second is the welcome's.
+        click_nth(&mut runner, "New set", 1);
+
+        assert_eq!(backend.created.borrow().len(), 1);
+        assert!(!has_text(&runner, "Welcome to Quiver"));
+    }
+
+    #[test]
+    fn the_welcome_starts_a_capture() {
+        let backend = FakeBackend {
+            windows: Ok(vec![window("Docs", &["https://d.example/"], true)]),
+            ..FakeBackend::default()
+        };
+        let (mut runner, backend) = launch_sets(backend, vec![]);
+
+        click_nth(&mut runner, "Capture window", 1);
+
+        let created = backend.created.borrow();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].name, "Docs");
+    }
+
+    #[test]
+    fn capture_without_a_supported_browser_names_the_supported_ones() {
+        let (mut runner, backend) = launch_capturing(Err(CaptureError::Unsupported {
+            browser: Some("vivaldi".into()),
+        }));
+        click(&mut runner, "Capture window");
+
+        let supported = "Quiver can capture tabs from Firefox, Zen and Brave.";
+        let (x, _) = center_of(&runner, supported);
+        assert!(x > 260., "shown in the main pane, at x = {x}");
+        assert!(has_text(&runner, "Your default browser is vivaldi"));
+        assert!(has_text(
+            &runner,
+            "Make one of them your default browser, then capture again."
+        ));
+        assert!(backend.created.borrow().is_empty());
+    }
+
+    #[test]
+    fn capture_without_a_default_browser_says_none_was_found() {
+        let (mut runner, _) = launch_capturing(Err(CaptureError::Unsupported { browser: None }));
+        click(&mut runner, "Capture window");
+
+        assert!(has_text(&runner, "No default browser found"));
+        assert!(has_text(
+            &runner,
+            "Quiver can capture tabs from Firefox, Zen and Brave."
+        ));
+    }
+
+    #[test]
     fn capture_can_be_cancelled() {
         let (mut runner, backend) = launch_capturing(Ok(vec![
             window("Docs", &["https://d.example/"], false),
@@ -1090,7 +1251,9 @@ mod tests {
 
     #[test]
     fn capture_errors_and_empty_sessions_are_shown() {
-        let (mut runner, _) = launch_capturing(Err("no session file found for brave".into()));
+        let (mut runner, _) = launch_capturing(Err(CaptureError::Failed(
+            "no session file found for brave".into(),
+        )));
         click(&mut runner, "Capture window");
         assert!(has_text(
             &runner,
@@ -1858,7 +2021,9 @@ mod tests {
 
     #[test]
     fn errors_show_in_the_main_pane_until_dismissed() {
-        let (mut runner, _) = launch_capturing(Err("no session file found for brave".into()));
+        let (mut runner, _) = launch_capturing(Err(CaptureError::Failed(
+            "no session file found for brave".into(),
+        )));
         click(&mut runner, "Capture window");
 
         let error = "Could not capture: no session file found for brave";

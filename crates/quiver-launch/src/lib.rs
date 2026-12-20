@@ -21,7 +21,7 @@ mod resolve;
 mod run;
 mod snss;
 
-pub use capture::{Window, capture};
+pub use capture::{CAPTURE_BROWSERS, Window, capture};
 pub use env::{Environment, WindowWait};
 pub use plan::{Plan, Step, plan};
 pub use resolve::{DetectedBrowser, resolve};
