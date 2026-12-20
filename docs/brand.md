@@ -22,7 +22,20 @@ After you change either SVG, run `crates/quiver-app/assets/icons/render.sh` (it 
 | Yellow | `#ffc400` | The middle arrowhead. |
 | Cyan | `#00d2ff` | The outer arrowhead. |
 
-The three arrow colours are accents. Use them together, in this order, and on a dark background.
+The three arrow colours are accents. In the mark, use them together, in this order, and on a dark background.
+
+## In the app
+
+The app's theme (`crates/quiver-app/src/theme.rs`) is built from the palette. The colours are defined once there, in `theme::brand`, and the icon tests check the SVGs against them.
+
+| Role | Colour |
+| --- | --- |
+| Accent: filled buttons, focus, links, outline text | Cyan, with Tile text on it. White on cyan is too faint. |
+| Sidebar | Tile. The window background is a step darker (`#101012`). |
+| Errors and destructive actions | Red |
+| Warnings and a running sync | Yellow |
+
+The opening's cream is not used in the app.
 
 ## Rules
 

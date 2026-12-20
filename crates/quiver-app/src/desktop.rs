@@ -158,15 +158,20 @@ mod tests {
         }
     }
 
-    /// The brand palette, as in docs/brand.md: tile, opening, then the
+    /// The brand palette the app's theme uses: tile, opening, then the
     /// three arrows.
-    const BRAND: [(&str, [u8; 3]); 5] = [
-        ("tile", [0x18, 0x18, 0x1b]),
-        ("opening", [0xed, 0xe6, 0xd6]),
-        ("red", [0xff, 0x3d, 0x2e]),
-        ("yellow", [0xff, 0xc4, 0x00]),
-        ("cyan", [0x00, 0xd2, 0xff]),
-    ];
+    fn brand() -> [(&'static str, [u8; 3]); 5] {
+        use crate::theme::brand::*;
+
+        [
+            ("tile", TILE),
+            ("opening", OPENING),
+            ("red", RED),
+            ("yellow", YELLOW),
+            ("cyan", CYAN),
+        ]
+        .map(|(name, color)| (name, [color.r(), color.g(), color.b()]))
+    }
 
     /// Every `#rrggbb` colour the SVG uses.
     fn svg_colours(svg: &str) -> Vec<[u8; 3]> {
@@ -201,7 +206,7 @@ mod tests {
     #[test]
     fn the_icon_is_drawn_in_the_brand_palette() {
         let small = include_bytes!("../assets/icons/small.svg");
-        let mut brand: Vec<[u8; 3]> = BRAND.iter().map(|(_, rgb)| *rgb).collect();
+        let mut brand: Vec<[u8; 3]> = brand().iter().map(|(_, rgb)| *rgb).collect();
         brand.sort();
 
         for (name, svg) in [("dev.pinya.Quiver.svg", SVG), ("small.svg", small)] {
@@ -214,7 +219,7 @@ mod tests {
     fn each_png_is_rendered_from_the_current_icon() {
         for (size, png) in PNGS {
             let pixels = opaque_pixels(png);
-            for (name, rgb) in BRAND {
+            for (name, rgb) in brand() {
                 let close = |px: &[u8; 3]| px.iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 24);
                 assert!(pixels.iter().any(close), "{size}.png has no {name}");
             }
