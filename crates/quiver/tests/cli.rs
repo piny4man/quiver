@@ -270,13 +270,9 @@ async fn open_browser_flag_overrides_the_default() {
     let out = home.quiver(&["open", "Operations", "--browser", "zen"]);
 
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(
-        wait_for_lines(&home.log("zen"), 2),
-        [
-            format!("--new-window {}", URLS[1]),
-            format!("--new-tab {}", URLS[0])
-        ]
-    );
+    let lines = wait_for_lines(&home.log("zen"), 2);
+    assert_eq!(lines[0], format!("--new-window {}", URLS[1]));
+    assert!(lines[1].starts_with("--data data:text/html"), "{lines:?}");
     assert!(!home.log("brave").exists());
 }
 

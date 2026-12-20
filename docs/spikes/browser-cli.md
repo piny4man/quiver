@@ -68,12 +68,26 @@ Tested with window u1, then `--new-tab` u3 and u2 (1.5 s sleep). The new window 
 
 End-to-end check, 2026-12-13, with both prefs set in a throwaway profile: cold start and already running (two marker windows) both gave one new window with A B C in order, and the marker windows were unchanged. Each Zen window also holds a hidden empty tab (`zenIsEmpty: true` in the session file); it is Zen's own and is not a tab of the set.
 
+### Little Zen (Zen 1.25 and later, NUKE-284)
+
+Zen 1.25 made Little Zen, a small pop-up window, the default route for links from other apps (the setting "Links from other apps open in Little Zen"). Every `--new-tab` URL goes through that route, so the recipe above put all tabs but the first in Little Zen windows.
+
+`--data <data: URL>` skips the route. In Zen's `handURIToExistingBrowser` patch, `handleExternalUri` is not called when `forceAllowDataURI` is set, and only `--data` sets it. The flag exists in Zen 1.24 (Firefox 159) and later.
+
+So Quiver opens each tab after the first with `--data`, as a page that replaces itself with the tab's URL: `<script>location.replace("<url>")</script>`, percent-encoded. `location.replace` leaves no `data:` entry in the tab's history.
+
+Checked 2026-12-20 on Zen 1.27b, with a throwaway profile and the Little Zen setting on:
+
+- With Zen already running, `--new-tab` put Q2 and Q1 in two Little Zen windows. With `--data`, one new normal window held Q1 Q2 Q3 in order, each with one history entry, and no Little Zen window opened.
+- On a cold start, one window held exactly Q1 Q2 Q3.
+- Window sync (quirk 2) still copies the other windows' tabs into the new window while it is on.
+
 The wait is fragile. v0 should poll for the window, with a timeout, and fall back to "open all, accept Little Zen".
 
 ## Decision
 
 - **Brave/Chromium: GO.** It is one call and fully meets the spec.
-- **Zen: GO, degraded.** v0 ships the sequenced recipe and puts the two Zen prefs on a "recommended settings" help page. Without those prefs, the set still opens, but in popups or synced windows. Do not edit user profiles.
+- **Zen: GO, degraded.** v0 ships the sequenced recipe and puts the two Zen prefs on a "recommended settings" help page. Without those prefs, the set still opens, but in popups or synced windows. Do not edit user profiles. Since NUKE-284 the tabs after the first go through `--data`, so they no longer open in Little Zen.
 - **Firefox: GO, sequenced.** One window needs the sequence `--new-window u1`, wait, then `--new-tab u2` … `uN` in order. A single `--new-window u1 u2 u3` call splits the set across two windows. Tested with Firefox Developer Edition.
 - **Flatpak: out of scope.** Not a requirement.
 - Detection uses mimeapps.list parsing, with `xdg-settings` as a fallback.
