@@ -6,6 +6,8 @@ The release workflow uses the section for the tagged version as the GitHub Relea
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-21
+
 ### Added
 
 - The change queue syncs devices that are not on at the same time. Run `quiver-queue` next to your relay and enter its URL under **Settings → Sync → Queue**. When no other device is on, a device leaves its changes in the queue, and the others collect and merge them when they start. Each change is sealed for each member with that member's key, so the queue can't read your sets. An entry is deleted once every member has collected it, and expires after 90 days. See [Self-host a relay](docs/self-host-relay.md#run-the-change-queue).
@@ -87,7 +89,8 @@ First release.
 - Optional sync between your devices over your own relay, with one-time pairing tickets. The relay token is kept in the system keyring.
 - Linux builds for x86_64 and aarch64, with a one-line installer.
 
-[Unreleased]: https://github.com/piny4man/quiver/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/piny4man/quiver/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/piny4man/quiver/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/piny4man/quiver/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/piny4man/quiver/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/piny4man/quiver/compare/v0.1.0...v1.0.0
