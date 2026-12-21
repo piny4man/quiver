@@ -6,6 +6,11 @@ The release workflow uses the section for the tagged version as the GitHub Relea
 
 ## [Unreleased]
 
+### Added
+
+- The change queue answers `/healthz` without the token, for health checks. The image now includes `curl`, so platforms such as Coolify can run the check inside the container.
+- The self-host guide explains how to add the queue in Coolify when the relay runs there as its own application.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added
