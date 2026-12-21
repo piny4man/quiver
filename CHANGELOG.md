@@ -6,6 +6,8 @@ The release workflow uses the section for the tagged version as the GitHub Relea
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-21
+
 ### Added
 
 - The change queue answers `/healthz` without the token, for health checks. The image now includes `curl`, so platforms such as Coolify can run the check inside the container.
@@ -94,7 +96,8 @@ First release.
 - Optional sync between your devices over your own relay, with one-time pairing tickets. The relay token is kept in the system keyring.
 - Linux builds for x86_64 and aarch64, with a one-line installer.
 
-[Unreleased]: https://github.com/piny4man/quiver/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/piny4man/quiver/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/piny4man/quiver/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/piny4man/quiver/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/piny4man/quiver/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/piny4man/quiver/compare/v1.0.0...v1.0.1

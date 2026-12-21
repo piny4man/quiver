@@ -5253,7 +5253,7 @@ dependencies = [
 
 [[package]]
 name = "quiver"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "clap",
  "hotpath",
@@ -5272,7 +5272,7 @@ dependencies = [
 
 [[package]]
 name = "quiver-app"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "chrono",
  "freya",
@@ -5290,7 +5290,7 @@ dependencies = [
 
 [[package]]
 name = "quiver-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "chrono",
  "getrandom 0.3.4",
@@ -5306,7 +5306,7 @@ dependencies = [
 
 [[package]]
 name = "quiver-launch"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "chrono",
  "lz4_flex",
@@ -5320,7 +5320,7 @@ dependencies = [
 
 [[package]]
 name = "quiver-queue"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "axum",
  "blake3",
@@ -5337,7 +5337,7 @@ dependencies = [
 
 [[package]]
 name = "quiver-sync"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "axum",
  "blake3",
