@@ -6,6 +6,16 @@ The release workflow uses the section for the tagged version as the GitHub Relea
 
 ## [Unreleased]
 
+### Added
+
+- Sync merges sets. Devices no longer need to be on together: edit sets on one device, then open another, and the next sync combines both. Tabs added on each device are all kept, and changes to different parts of a set, such as a rename and a colour, are combined.
+- When two devices change the same thing differently, the set has a conflict. Each device shows its own version until it is settled. `quiver conflicts` lists conflicts, and `quiver conflicts resolve <id> --mine|--theirs|--both` settles one on every device. In the app, a set with a conflict is marked, and **Resolve** offers keep mine, keep theirs or keep both.
+
+### Changed
+
+- The sync protocol is now version 2. Update Quiver on every device: a device on an older version can't sync with a newer one.
+- A deleted set keeps its tabs, so a conflict can bring it back.
+
 ## [1.0.1] - 2026-12-20
 
 ### Added

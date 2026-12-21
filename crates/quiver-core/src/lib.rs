@@ -1,10 +1,12 @@
 //! Quiver core: tab set model and local SQLite store.
 
 pub mod model;
+pub mod replica;
 pub mod store;
 
 pub use model::{
-    BrowserKind, DeviceId, LaunchSettings, LaunchTarget, NewTabSet, Peer, Stamp, SyncSettings,
-    TabEntry, TabSet,
+    BrowserKind, DeviceId, LaunchSettings, LaunchTarget, NewTabSet, Peer, SyncSettings, TabEntry,
+    TabSet,
 };
-pub use store::{Error, Store};
+pub use replica::{Clock, Conflict, Dot, Keep, Replica};
+pub use store::{Error, SetConflicts, Store};

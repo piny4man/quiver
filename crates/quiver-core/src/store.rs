@@ -1,8 +1,9 @@
 //! Local SQLite store (sqlx).
 //!
 //! Every write stamps `updated_at` (unix millis, strictly increasing per set)
-//! and `updated_by` (this store's device id). Deletes leave a tombstone, so a
-//! later sync layer can do last-write-wins per set.
+//! and `updated_by` (this store's device id), for display. Each set also keeps
+//! its merge state, a [`Replica`], which sync merges by. Deletes leave a
+//! tombstone with its tabs.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -15,9 +16,10 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::model::{
-    BrowserKind, DeviceId, LaunchSettings, LaunchTarget, NewTabSet, Peer, Stamp, SyncSettings,
-    TabEntry, TabSet,
+    BrowserKind, DeviceId, LaunchSettings, LaunchTarget, NewTabSet, Peer, SyncSettings, TabEntry,
+    TabSet,
 };
+use crate::replica::{Clock, Conflict, Keep, Replica};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -39,8 +41,17 @@ pub enum Error {
     EmptyName,
     #[error("corrupt row: {0}")]
     Corrupt(String),
+    #[error("tab set {0} has no conflicts")]
+    NoConflicts(Uuid),
     #[error("relay URL must start with http:// or https://")]
     RelayScheme,
+}
+
+/// A set as this device shows it, and what still waits to be settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetConflicts {
+    pub set: TabSet,
+    pub conflicts: Vec<Conflict>,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -95,6 +106,7 @@ impl Store {
     async fn connect(pool: SqlitePool, memory: Option<Arc<Keeper>>) -> Result<Self> {
         MIGRATOR.run(&pool).await?;
         let device = load_or_create_device_id(&pool).await?;
+        backfill_replicas(&pool).await?;
         Ok(Self {
             pool,
             device,
@@ -119,20 +131,7 @@ impl Store {
         };
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO tab_sets (id, name, color, browser, profile, updated_at, updated_by, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
-        )
-        .bind(set.id.to_string())
-        .bind(&set.name)
-        .bind(&set.color)
-        .bind(set.target.browser.as_ref().map(ToString::to_string))
-        .bind(&set.target.profile)
-        .bind(set.updated_at.timestamp_millis())
-        .bind(set.updated_by.to_string())
-        .execute(&mut *tx)
-        .await?;
-        insert_tabs(&mut tx, set.id, &set.tabs).await?;
+        save(&mut tx, &set, &Replica::create(&set)).await?;
         tx.commit().await?;
         Ok(set)
     }
@@ -166,106 +165,130 @@ impl Store {
         let name = validated_name(&set.name)?;
         let mut tx = self.pool.begin().await?;
         let current = live(&mut tx, set.id).await?;
+        let replica = load_replica(&mut tx, set.id).await?;
 
-        let saved = TabSet {
-            id: set.id,
+        let next = TabSet {
             name,
-            color: set.color.clone(),
             tabs: numbered(set.tabs.clone()),
-            target: set.target.clone(),
-            updated_at: next_stamp(current.updated_at),
-            updated_by: self.device,
-            deleted: false,
+            ..set.clone()
         };
-        sqlx::query(
-            "UPDATE tab_sets SET name = ?, color = ?, browser = ?, profile = ?, updated_at = ?, updated_by = ?
-             WHERE id = ?",
-        )
-        .bind(&saved.name)
-        .bind(&saved.color)
-        .bind(saved.target.browser.as_ref().map(ToString::to_string))
-        .bind(&saved.target.profile)
-        .bind(saved.updated_at.timestamp_millis())
-        .bind(saved.updated_by.to_string())
-        .bind(saved.id.to_string())
-        .execute(&mut *tx)
-        .await?;
-        delete_tabs(&mut tx, saved.id).await?;
-        insert_tabs(&mut tx, saved.id, &saved.tabs).await?;
+        let at = next_stamp(current.updated_at);
+        let replica = replica.edit(&current, &next, self.device, at);
+        let saved = replica.materialize(Some(&next))?;
+        save(&mut tx, &saved, &replica).await?;
         tx.commit().await?;
         Ok(saved)
     }
 
-    /// Marks the set deleted and drops its tabs. The row stays as a tombstone.
+    /// Marks the set deleted. The row stays as a tombstone, tabs included.
     pub async fn delete(&self, id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let current = live(&mut tx, id).await?;
-        sqlx::query("UPDATE tab_sets SET deleted = 1, updated_at = ?, updated_by = ? WHERE id = ?")
-            .bind(next_stamp(current.updated_at).timestamp_millis())
-            .bind(self.device.to_string())
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        delete_tabs(&mut tx, id).await?;
+        let replica = load_replica(&mut tx, id)
+            .await?
+            .delete(self.device, next_stamp(current.updated_at));
+        let saved = replica.materialize(Some(&current))?;
+        save(&mut tx, &saved, &replica).await?;
         tx.commit().await?;
         Ok(())
     }
 
-    /// The stamp of every set, tombstones included. What a peer compares against.
-    pub async fn stamps(&self) -> Result<Vec<Stamp>> {
-        let rows = sqlx::query("SELECT id, updated_at, updated_by FROM tab_sets")
-            .fetch_all(&self.pool)
-            .await?;
+    /// Every set's clock, tombstones included. What a peer compares against.
+    pub async fn clocks(&self) -> Result<Vec<(Uuid, Clock)>> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT id, clock FROM tab_sets WHERE clock IS NOT NULL")
+                .fetch_all(&self.pool)
+                .await?;
         rows.iter()
-            .map(|row| {
-                let id: String = row.try_get("id")?;
-                let updated_by: String = row.try_get("updated_by")?;
-                Ok(Stamp {
-                    updated_at: millis(row.try_get("updated_at")?)?,
-                    updated_by: DeviceId(parse_uuid(&updated_by)?),
-                    id: parse_uuid(&id)?,
-                })
-            })
+            .map(|(id, clock)| Ok((parse_uuid(id)?, from_json(clock)?)))
             .collect()
     }
 
-    /// Applies a set from another device if it wins over the local copy.
-    ///
-    /// Returns whether it was applied. The set keeps the other device's stamps,
-    /// and a tombstone keeps no tabs.
-    pub async fn merge(&self, remote: &TabSet) -> Result<bool> {
-        let name = validated_name(&remote.name)?;
-        let mut tx = self.pool.begin().await?;
-        if let Some(local) = fetch(&mut tx, remote.id).await?
-            && local.stamp() >= remote.stamp()
-        {
-            return Ok(false);
-        }
+    /// The merge state of a set, tombstones included, to send to another device.
+    pub async fn replica(&self, id: Uuid) -> Result<Option<Replica>> {
+        let json: Option<Option<String>> =
+            sqlx::query_scalar("SELECT replica FROM tab_sets WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        json.flatten().map(|json| from_json(&json)).transpose()
+    }
 
-        sqlx::query(
-            "INSERT INTO tab_sets (id, name, color, browser, profile, updated_at, updated_by, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (id) DO UPDATE SET
-                 name = excluded.name, color = excluded.color, browser = excluded.browser,
-                 profile = excluded.profile, updated_at = excluded.updated_at,
-                 updated_by = excluded.updated_by, deleted = excluded.deleted",
-        )
-        .bind(remote.id.to_string())
-        .bind(name)
-        .bind(&remote.color)
-        .bind(remote.target.browser.as_ref().map(ToString::to_string))
-        .bind(&remote.target.profile)
-        .bind(remote.updated_at.timestamp_millis())
-        .bind(remote.updated_by.to_string())
-        .bind(i64::from(remote.deleted))
-        .execute(&mut *tx)
-        .await?;
-        delete_tabs(&mut tx, remote.id).await?;
-        if !remote.deleted {
-            insert_tabs(&mut tx, remote.id, &numbered(remote.tabs.clone())).await?;
-        }
+    /// Merges a copy of a set from another device. Returns whether anything
+    /// changed here. Values both devices changed differently stay as
+    /// conflicts, and this device keeps showing its own until they are
+    /// settled with [`Store::resolve`].
+    pub async fn merge(&self, remote: &Replica) -> Result<bool> {
+        remote.validate()?;
+        let mut tx = self.pool.begin().await?;
+        let (replica, shown) = match fetch(&mut tx, remote.id).await? {
+            Some(shown) => {
+                let local = load_replica(&mut tx, remote.id).await?;
+                let merged = local.merge(remote);
+                if merged == local {
+                    return Ok(false);
+                }
+                (merged, Some(shown))
+            }
+            None => (remote.clone(), None),
+        };
+        let set = replica.materialize(shown.as_ref())?;
+        save(&mut tx, &set, &replica).await?;
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// Sets with conflicts, tombstones included: a set deleted here and
+    /// edited elsewhere is listed so it can be brought back.
+    pub async fn conflicts(&self) -> Result<Vec<SetConflicts>> {
+        let mut conn = self.pool.acquire().await?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM tab_sets WHERE conflicted = 1 ORDER BY name COLLATE NOCASE, id",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let id = parse_uuid(&id)?;
+            let Some(set) = fetch(&mut conn, id).await? else {
+                continue;
+            };
+            let conflicts = load_replica(&mut conn, id).await?.conflicts(&set);
+            if !conflicts.is_empty() {
+                out.push(SetConflicts { set, conflicts });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Settles every conflict of a set, for every device it syncs with. With
+    /// [`Keep::Both`], their version is also saved as a new set, returned here.
+    pub async fn resolve(&self, id: Uuid, keep: Keep) -> Result<Option<TabSet>> {
+        let mut tx = self.pool.begin().await?;
+        let shown = fetch(&mut tx, id).await?.ok_or(Error::NotFound(id))?;
+        let replica = load_replica(&mut tx, id).await?;
+        if !replica.has_conflicts() {
+            return Err(Error::NoConflicts(id));
+        }
+        let (replica, copy) =
+            replica.resolve(&shown, keep, self.device, next_stamp(shown.updated_at));
+        let saved = replica.materialize(Some(&shown))?;
+        save(&mut tx, &saved, &replica).await?;
+        tx.commit().await?;
+
+        match copy {
+            Some(copy) => Ok(Some(
+                self.create(NewTabSet {
+                    name: copy.name,
+                    color: copy.color,
+                    tabs: copy.tabs,
+                    target: copy.target,
+                })
+                .await?,
+            )),
+            None => Ok(None),
+        }
     }
 
     /// The devices this one syncs with.
@@ -417,6 +440,68 @@ async fn load_or_create_device_id(pool: &SqlitePool) -> Result<DeviceId> {
     parse_uuid(&value).map(DeviceId)
 }
 
+/// Gives every set saved before version counters its merge state.
+async fn backfill_replicas(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM tab_sets WHERE replica IS NULL")
+        .fetch_all(&mut *tx)
+        .await?;
+    for id in ids {
+        if let Some(set) = fetch(&mut tx, parse_uuid(&id)?).await? {
+            save(&mut tx, &set, &Replica::legacy(&set)).await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn load_replica(conn: &mut SqliteConnection, id: Uuid) -> Result<Replica> {
+    let json: Option<String> = sqlx::query_scalar("SELECT replica FROM tab_sets WHERE id = ?")
+        .bind(id.to_string())
+        .fetch_optional(conn)
+        .await?
+        .flatten();
+    from_json(&json.ok_or(Error::NotFound(id))?)
+}
+
+/// Writes the set as shown, its tabs and its merge state.
+async fn save(conn: &mut SqliteConnection, set: &TabSet, replica: &Replica) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO tab_sets
+             (id, name, color, browser, profile, updated_at, updated_by, deleted, replica, clock, conflicted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET
+             name = excluded.name, color = excluded.color, browser = excluded.browser,
+             profile = excluded.profile, updated_at = excluded.updated_at,
+             updated_by = excluded.updated_by, deleted = excluded.deleted,
+             replica = excluded.replica, clock = excluded.clock,
+             conflicted = excluded.conflicted",
+    )
+    .bind(set.id.to_string())
+    .bind(&set.name)
+    .bind(&set.color)
+    .bind(set.target.browser.as_ref().map(ToString::to_string))
+    .bind(&set.target.profile)
+    .bind(set.updated_at.timestamp_millis())
+    .bind(set.updated_by.to_string())
+    .bind(i64::from(set.deleted))
+    .bind(to_json(replica)?)
+    .bind(to_json(replica.clock())?)
+    .bind(i64::from(replica.has_conflicts()))
+    .execute(&mut *conn)
+    .await?;
+    delete_tabs(conn, set.id).await?;
+    insert_tabs(conn, set.id, &set.tabs).await
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(|e| Error::Corrupt(format!("json: {e}")))
+}
+
+fn from_json<T: serde::de::DeserializeOwned>(json: &str) -> Result<T> {
+    serde_json::from_str(json).map_err(|e| Error::Corrupt(format!("json: {e}")))
+}
+
 /// The set, which must exist and not be a tombstone.
 async fn live(conn: &mut SqliteConnection, id: Uuid) -> Result<TabSet> {
     match fetch(conn, id).await? {
@@ -537,4 +622,43 @@ fn now_millis() -> DateTime<Utc> {
 /// A stamp strictly after `previous`, even within the same millisecond.
 fn next_stamp(previous: DateTime<Utc>) -> DateTime<Utc> {
     now_millis().max(previous + chrono::Duration::milliseconds(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A store holding one set as a build from before version counters saved it.
+    async fn store_with_legacy_set(id: Uuid, by: DeviceId) -> Store {
+        let store = Store::open_in_memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO tab_sets (id, name, color, browser, profile, updated_at, updated_by, deleted)
+             VALUES (?, 'Work', NULL, 'zen', NULL, 5000, ?, 0)",
+        )
+        .bind(id.to_string())
+        .bind(by.to_string())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO tab_entries (set_id, position, url, title) VALUES (?, 0, 'https://a.example/', 'A')")
+            .bind(id.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        backfill_replicas(&store.pool).await.unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn sets_from_before_version_counters_get_one_on_open_and_match_across_devices() {
+        let id = Uuid::now_v7();
+        let by = DeviceId::new();
+        let here = store_with_legacy_set(id, by).await;
+        let there = store_with_legacy_set(id, by).await;
+
+        assert_eq!(here.clocks().await.unwrap(), there.clocks().await.unwrap());
+        let replica = there.replica(id).await.unwrap().expect("a replica");
+        assert!(!here.merge(&replica).await.unwrap());
+        assert_eq!(here.get(id).await.unwrap().unwrap().tabs.len(), 1);
+    }
 }

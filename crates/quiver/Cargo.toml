@@ -25,6 +25,7 @@ quiver-launch.workspace = true
 quiver-sync.workspace = true
 tokio.workspace = true
 url.workspace = true
+uuid.workspace = true
 
 [features]
 # Profile the desktop app with hotpath:

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use quiver_core::{BrowserKind, NewTabSet, Store, TabEntry, TabSet};
 use tempfile::TempDir;
 use url::Url;
+use uuid::Uuid;
 
 const URLS: [&str; 2] = ["https://one.example/", "https://two.example/"];
 
@@ -109,7 +110,8 @@ impl Home {
     }
 
     fn run(&self, program: &Path, args: &[&str], stdin: &str) -> Output {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .env_clear()
             .env("HOME", self.dir.path())
@@ -127,9 +129,22 @@ impl Home {
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        // An executable a test has just written can still be open for
+        // writing in a child another test thread forked meanwhile; Linux
+        // then refuses to run it ("Text file busy") until that child execs.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut child = loop {
+            match command.spawn() {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                spawned => break spawned.unwrap(),
+            }
+        };
         child
             .stdin
             .take()
@@ -807,5 +822,152 @@ async fn uninstall_purge_also_removes_the_sets() {
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("keyring"),
         "{out:?}"
+    );
+}
+
+// --- conflicts ---
+
+/// Sends every set `from` holds to `to`, as a sync would.
+async fn send(from: &Store, to: &Store) {
+    for (id, _) in from.clocks().await.unwrap() {
+        let replica = from.replica(id).await.unwrap().unwrap();
+        to.merge(&replica).await.unwrap();
+    }
+}
+
+/// Renames `Operations` here and, differently, on another device, then
+/// syncs. Returns the set's id.
+async fn clashing_renames(home: &Home) -> Uuid {
+    let here = home.store().await;
+    let there = Store::open_in_memory().await.unwrap();
+    send(&here, &there).await;
+    let mut set = home.sets().await.remove(0);
+    let id = set.id;
+    set.name = "Ops here".into();
+    here.update(&set).await.unwrap();
+    let mut theirs = there.get(id).await.unwrap().unwrap();
+    theirs.name = "Ops there".into();
+    there.update(&theirs).await.unwrap();
+    send(&there, &here).await;
+    id
+}
+
+fn short(id: Uuid) -> String {
+    id.to_string()[..8].to_owned()
+}
+
+#[tokio::test]
+async fn conflicts_with_none_says_so() {
+    let home = Home::new().await;
+
+    let out = home.quiver(&["conflicts"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "No conflicts.\n");
+}
+
+#[tokio::test]
+async fn conflicts_lists_each_value_both_devices_changed() {
+    let home = Home::new().await;
+    let id = clashing_renames(&home).await;
+
+    let out = home.quiver(&["conflicts"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains(&format!("{}  Ops here", short(id))), "{text}");
+    assert!(
+        text.contains(r#"name: "Ops here" here, "Ops there" on another device"#),
+        "{text}"
+    );
+    assert!(text.contains("quiver conflicts resolve"), "{text}");
+}
+
+#[tokio::test]
+async fn a_set_deleted_here_and_edited_elsewhere_is_listed() {
+    let home = Home::new().await;
+    let here = home.store().await;
+    let there = Store::open_in_memory().await.unwrap();
+    send(&here, &there).await;
+    let set = home.sets().await.remove(0);
+    here.delete(set.id).await.unwrap();
+    let mut theirs = there.get(set.id).await.unwrap().unwrap();
+    theirs.name = "Still needed".into();
+    there.update(&theirs).await.unwrap();
+    send(&there, &here).await;
+
+    let out = home.quiver(&["conflicts"]);
+
+    let text = stdout(&out);
+    assert!(
+        text.contains("deleted here, edited on another device"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn resolve_theirs_shows_their_version_and_settles_it() {
+    let home = Home::new().await;
+    let id = clashing_renames(&home).await;
+
+    let out = home.quiver(&["conflicts", "resolve", &short(id), "--theirs"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(home.sets().await[0].name, "Ops there");
+    assert!(home.store().await.conflicts().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn resolve_mine_keeps_this_devices_version() {
+    let home = Home::new().await;
+    let id = clashing_renames(&home).await;
+
+    let out = home.quiver(&["conflicts", "resolve", &id.to_string(), "--mine"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(home.sets().await[0].name, "Ops here");
+    assert!(home.store().await.conflicts().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn resolve_both_keeps_mine_and_saves_theirs_as_a_new_set() {
+    let home = Home::new().await;
+    let id = clashing_renames(&home).await;
+
+    let out = home.quiver(&["conflicts", "resolve", &short(id), "--both"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("Saved their version as \"Ops there\""));
+    let names: Vec<String> = home.sets().await.into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["Ops here", "Ops there"]);
+}
+
+#[tokio::test]
+async fn resolve_needs_exactly_one_choice() {
+    let home = Home::new().await;
+    let id = clashing_renames(&home).await;
+
+    for args in [vec![], vec!["--mine", "--theirs"]] {
+        let mut all = vec!["conflicts", "resolve"];
+        let id = short(id);
+        all.push(&id);
+        all.extend(args);
+        let out = home.quiver(&all);
+        assert!(!out.status.success(), "{all:?} succeeded");
+    }
+    assert_eq!(home.store().await.conflicts().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn resolve_an_id_with_no_conflict_fails_with_a_message() {
+    let home = Home::new().await;
+
+    let out = home.quiver(&["conflicts", "resolve", "deadbeef", "--mine"]);
+
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no set with conflicts matches \"deadbeef\""),
+        "{}",
+        stderr(&out)
     );
 }

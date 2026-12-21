@@ -1,7 +1,6 @@
-//! Last-write-wins merge of sets from other devices, and the peer list.
+//! Merging sets from other devices, and the peer list.
 
-use chrono::{DateTime, Duration, Utc};
-use quiver_core::{DeviceId, NewTabSet, Peer, Store, TabEntry, TabSet};
+use quiver_core::{Conflict, Keep, NewTabSet, Peer, Store, TabEntry};
 use url::Url;
 use uuid::Uuid;
 
@@ -9,204 +8,209 @@ fn tab(url: &str) -> TabEntry {
     TabEntry::new(Url::parse(url).unwrap())
 }
 
-fn at(millis: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(millis).unwrap()
-}
-
-/// A set as another device would send it.
-fn remote(id: Uuid, name: &str, updated_at: DateTime<Utc>, by: DeviceId) -> TabSet {
-    TabSet {
-        id,
-        name: name.into(),
-        color: Some("teal".into()),
-        tabs: vec![tab("https://a.example/"), tab("https://b.example/")],
-        target: Default::default(),
-        updated_at,
-        updated_by: by,
-        deleted: false,
+/// Sends every set `from` has to `to`, as one exchange would.
+async fn send(from: &Store, to: &Store) -> usize {
+    let mut applied = 0;
+    for (id, _) in from.clocks().await.unwrap() {
+        let replica = from.replica(id).await.unwrap().unwrap();
+        if to.merge(&replica).await.unwrap() {
+            applied += 1;
+        }
     }
+    applied
 }
 
-async fn local_set(store: &Store, name: &str) -> TabSet {
-    store
+async fn meet(a: &Store, b: &Store) {
+    send(a, b).await;
+    send(b, a).await;
+}
+
+/// Two devices sharing one set named Work with two tabs.
+async fn pair() -> (Store, Store, Uuid) {
+    let a = Store::open_in_memory().await.unwrap();
+    let b = Store::open_in_memory().await.unwrap();
+    let set = a
         .create(NewTabSet {
-            name: name.into(),
-            tabs: vec![tab("https://local.example/")],
+            name: "Work".into(),
+            tabs: vec![tab("https://a.example/"), tab("https://b.example/")],
             ..Default::default()
         })
         .await
-        .unwrap()
+        .unwrap();
+    send(&a, &b).await;
+    (a, b, set.id)
+}
+
+async fn edit(store: &Store, id: Uuid, change: impl FnOnce(&mut quiver_core::TabSet)) {
+    let mut set = store.get(id).await.unwrap().unwrap();
+    change(&mut set);
+    store.update(&set).await.unwrap();
 }
 
 #[tokio::test]
-async fn an_unknown_set_is_added_with_its_stamps() {
-    let store = Store::open_in_memory().await.unwrap();
-    let other = DeviceId::new();
-    let incoming = remote(Uuid::now_v7(), "Work", at(1_000), other);
+async fn an_unknown_set_is_added() {
+    let (a, b, id) = pair().await;
 
-    let applied = store.merge(&incoming).await.unwrap();
-
-    assert!(applied);
-    let mut tabs = incoming.tabs.clone();
-    tabs[1].position = 1;
-    let expected = TabSet {
-        tabs,
-        ..incoming.clone()
-    };
-    assert_eq!(store.get(incoming.id).await.unwrap(), Some(expected));
-}
-
-#[tokio::test]
-async fn a_newer_set_replaces_the_local_one() {
-    let store = Store::open_in_memory().await.unwrap();
-    let mine = local_set(&store, "Mine").await;
-    let incoming = remote(
-        mine.id,
-        "Theirs",
-        mine.updated_at + Duration::seconds(1),
-        DeviceId::new(),
-    );
-
-    assert!(store.merge(&incoming).await.unwrap());
-
-    let saved = store.get(mine.id).await.unwrap().unwrap();
-    assert_eq!(saved.name, "Theirs");
-    assert_eq!(saved.tabs.len(), 2);
-    assert_eq!(saved.updated_by, incoming.updated_by);
-}
-
-#[tokio::test]
-async fn an_older_set_is_ignored() {
-    let store = Store::open_in_memory().await.unwrap();
-    let mine = local_set(&store, "Mine").await;
-    let incoming = remote(
-        mine.id,
-        "Stale",
-        mine.updated_at - Duration::seconds(1),
-        DeviceId::new(),
-    );
-
-    assert!(!store.merge(&incoming).await.unwrap());
-
-    assert_eq!(store.get(mine.id).await.unwrap(), Some(mine));
+    assert_eq!(b.get(id).await.unwrap(), a.get(id).await.unwrap());
 }
 
 #[tokio::test]
 async fn the_same_set_twice_is_applied_once() {
-    let store = Store::open_in_memory().await.unwrap();
-    let incoming = remote(Uuid::now_v7(), "Work", at(1_000), DeviceId::new());
+    let (a, b, _) = pair().await;
 
-    assert!(store.merge(&incoming).await.unwrap());
-    assert!(!store.merge(&incoming).await.unwrap());
+    assert_eq!(send(&a, &b).await, 0);
+    assert_eq!(send(&b, &a).await, 0);
 }
 
 #[tokio::test]
-async fn on_equal_times_the_higher_device_id_wins() {
-    let store = Store::open_in_memory().await.unwrap();
-    let id = Uuid::now_v7();
-    let low = DeviceId(Uuid::from_u128(1));
-    let high = DeviceId(Uuid::from_u128(2));
+async fn tabs_added_apart_are_both_kept() {
+    let (a, b, id) = pair().await;
+    edit(&a, id, |s| s.tabs.push(tab("https://from-a.example/"))).await;
+    edit(&b, id, |s| s.tabs.push(tab("https://from-b.example/"))).await;
 
-    store
-        .merge(&remote(id, "Low", at(5_000), low))
-        .await
-        .unwrap();
-    let applied = store
-        .merge(&remote(id, "High", at(5_000), high))
-        .await
-        .unwrap();
-    let ignored = store
-        .merge(&remote(id, "Low", at(5_000), low))
-        .await
-        .unwrap();
+    meet(&a, &b).await;
 
-    assert!(applied);
-    assert!(!ignored);
-    assert_eq!(store.get(id).await.unwrap().unwrap().name, "High");
+    let here = a.get(id).await.unwrap().unwrap();
+    assert_eq!(here.tabs.len(), 4);
+    assert_eq!(here.tabs, b.get(id).await.unwrap().unwrap().tabs);
+    assert!(a.conflicts().await.unwrap().is_empty());
+    assert!(b.conflicts().await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn a_newer_tombstone_deletes_the_local_set() {
-    let store = Store::open_in_memory().await.unwrap();
-    let mine = local_set(&store, "Mine").await;
-    let tombstone = TabSet {
-        tabs: Vec::new(),
-        deleted: true,
-        ..remote(
-            mine.id,
-            "Mine",
-            mine.updated_at + Duration::seconds(1),
-            DeviceId::new(),
-        )
-    };
+async fn a_rename_and_a_color_change_apart_are_both_kept() {
+    let (a, b, id) = pair().await;
+    edit(&a, id, |s| s.name = "Job".into()).await;
+    edit(&b, id, |s| s.color = Some("plum".into())).await;
 
-    assert!(store.merge(&tombstone).await.unwrap());
+    meet(&a, &b).await;
 
-    assert!(store.list().await.unwrap().is_empty());
-    let saved = store.get(mine.id).await.unwrap().unwrap();
-    assert!(saved.deleted);
-    assert!(saved.tabs.is_empty());
+    for store in [&a, &b] {
+        let set = store.get(id).await.unwrap().unwrap();
+        assert_eq!(set.name, "Job");
+        assert_eq!(set.color.as_deref(), Some("plum"));
+    }
 }
 
 #[tokio::test]
-async fn a_tombstone_carries_no_tabs_even_if_sent_some() {
-    let store = Store::open_in_memory().await.unwrap();
-    let tombstone = TabSet {
-        deleted: true,
-        ..remote(Uuid::now_v7(), "Gone", at(1_000), DeviceId::new())
-    };
+async fn different_renames_wait_as_one_conflict_until_resolved() {
+    let (a, b, id) = pair().await;
+    edit(&a, id, |s| s.name = "Job".into()).await;
+    edit(&b, id, |s| s.name = "Office".into()).await;
 
-    store.merge(&tombstone).await.unwrap();
+    meet(&a, &b).await;
 
-    assert!(
-        store
-            .get(tombstone.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .tabs
-            .is_empty()
+    let listed = a.conflicts().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].set.id, id);
+    assert_eq!(
+        listed[0].conflicts,
+        vec![Conflict::Name {
+            mine: "Job".into(),
+            theirs: "Office".into(),
+        }]
     );
+
+    a.resolve(id, Keep::Theirs).await.unwrap();
+    meet(&a, &b).await;
+
+    for store in [&a, &b] {
+        assert_eq!(store.get(id).await.unwrap().unwrap().name, "Office");
+        assert!(store.conflicts().await.unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
-async fn a_local_edit_after_a_merge_wins_over_it_even_with_a_clock_ahead() {
-    let store = Store::open_in_memory().await.unwrap();
-    let ahead = Utc::now() + Duration::hours(1);
-    let ahead = at(ahead.timestamp_millis());
-    let incoming = remote(Uuid::now_v7(), "From the future", ahead, DeviceId::new());
-    store.merge(&incoming).await.unwrap();
+async fn keep_both_saves_their_version_as_a_new_set() {
+    let (a, b, id) = pair().await;
+    edit(&a, id, |s| s.name = "Job".into()).await;
+    edit(&b, id, |s| s.name = "Office".into()).await;
+    meet(&a, &b).await;
 
-    let mut edited = store.get(incoming.id).await.unwrap().unwrap();
-    edited.name = "Edited here".into();
-    let saved = store.update(&edited).await.unwrap();
+    let copy = a.resolve(id, Keep::Both).await.unwrap().expect("a copy");
 
-    assert!(saved.stamp() > incoming.stamp());
+    let mut names: Vec<String> = a
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Job", "Office"]);
+    assert_eq!(a.get(copy.id).await.unwrap(), Some(copy));
 }
 
 #[tokio::test]
-async fn a_set_with_an_empty_name_is_refused() {
-    let store = Store::open_in_memory().await.unwrap();
-    let incoming = remote(Uuid::now_v7(), "  ", at(1_000), DeviceId::new());
+async fn a_delete_against_an_edit_is_a_conflict_and_keep_theirs_restores_the_set() {
+    let (a, b, id) = pair().await;
+    a.delete(id).await.unwrap();
+    edit(&b, id, |s| s.tabs.push(tab("https://more.example/"))).await;
 
-    assert!(store.merge(&incoming).await.is_err());
-    assert_eq!(store.get(incoming.id).await.unwrap(), None);
+    meet(&a, &b).await;
+
+    assert!(a.list().await.unwrap().is_empty());
+    let listed = a.conflicts().await.unwrap();
+    assert_eq!(listed[0].conflicts, vec![Conflict::Deleted { here: true }]);
+
+    a.resolve(id, Keep::Theirs).await.unwrap();
+
+    let restored = a.list().await.unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].tabs.len(), 3);
 }
 
 #[tokio::test]
-async fn stamps_cover_every_set_including_tombstones() {
+async fn resolving_a_set_without_conflicts_is_refused() {
+    let (a, _, id) = pair().await;
+
+    assert!(a.resolve(id, Keep::Mine).await.is_err());
+}
+
+#[tokio::test]
+async fn a_merge_with_an_empty_name_is_refused() {
+    let (a, b, id) = pair().await;
+    let mut bad = a.replica(id).await.unwrap().unwrap();
+    let shown = a.get(id).await.unwrap().unwrap();
+    let mut next = shown.clone();
+    next.name = " ".into();
+    bad = bad.edit(&shown, &next, a.device_id(), shown.updated_at);
+
+    assert!(b.merge(&bad).await.is_err());
+    assert_eq!(b.get(id).await.unwrap().unwrap().name, "Work");
+}
+
+#[tokio::test]
+async fn clocks_cover_every_set_including_tombstones() {
     let store = Store::open_in_memory().await.unwrap();
-    let kept = local_set(&store, "Kept").await;
-    let gone = local_set(&store, "Gone").await;
+    let kept = store
+        .create(NewTabSet {
+            name: "Kept".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let gone = store
+        .create(NewTabSet {
+            name: "Gone".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     store.delete(gone.id).await.unwrap();
-    let gone = store.get(gone.id).await.unwrap().unwrap();
 
-    let mut stamps = store.stamps().await.unwrap();
-    stamps.sort_by_key(|s| s.id);
+    let mut ids: Vec<Uuid> = store
+        .clocks()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    ids.sort();
 
-    let mut expected = vec![kept.stamp(), gone.stamp()];
-    expected.sort_by_key(|s| s.id);
-    assert_eq!(stamps, expected);
+    let mut expected = vec![kept.id, gone.id];
+    expected.sort();
+    assert_eq!(ids, expected);
 }
 
 fn peer(id: &str, name: Option<&str>) -> Peer {

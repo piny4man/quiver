@@ -7,8 +7,11 @@ use chrono::{DateTime, Utc};
 use url::Url;
 use uuid::Uuid;
 
-/// Identifies the machine that last changed a record. Used for last-write-wins sync.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Identifies a machine. Each device counts its own writes to a set.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct DeviceId(pub Uuid);
 
 impl DeviceId {
@@ -100,31 +103,13 @@ pub struct TabSet {
     pub color: Option<String>,
     pub tabs: Vec<TabEntry>,
     pub target: LaunchTarget,
-    /// Millisecond precision, strictly increasing per set.
+    /// Millisecond precision, strictly increasing per set. For display only:
+    /// sync merges by version counters, so a wrong clock cannot pick a winner.
     pub updated_at: DateTime<Utc>,
     pub updated_by: DeviceId,
-    /// Tombstone for sync. A deleted set keeps its id and stamps but no tabs.
+    /// Tombstone for sync. A deleted set keeps its tabs, so a conflict can
+    /// bring it back.
     pub deleted: bool,
-}
-
-impl TabSet {
-    /// What last-write-wins compares.
-    pub fn stamp(&self) -> Stamp {
-        Stamp {
-            updated_at: self.updated_at,
-            updated_by: self.updated_by,
-            id: self.id,
-        }
-    }
-}
-
-/// The version of a set. A higher stamp wins: later `updated_at` first, then the
-/// higher device id, so every device picks the same winner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Stamp {
-    pub updated_at: DateTime<Utc>,
-    pub updated_by: DeviceId,
-    pub id: Uuid,
 }
 
 /// Another device this one syncs with. Filled in by pairing.

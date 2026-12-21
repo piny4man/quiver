@@ -208,3 +208,50 @@ async fn statuses_say_why_a_sync_failed() {
         Some("the device does not know this one; pair again")
     );
 }
+
+/// Accepts connections and does nothing with them.
+#[derive(Debug, Clone)]
+struct Idle;
+
+impl iroh::protocol::ProtocolHandler for Idle {
+    async fn accept(
+        &self,
+        _conn: iroh::endpoint::Connection,
+    ) -> Result<(), iroh::protocol::AcceptError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_on_another_protocol_version_is_named_as_such() {
+    let (_relay, url) = relay_server().await;
+    let a = device(&url, "A").await;
+    // An older build: it speaks only the first sync protocol.
+    let old = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .relay_mode(quiver_sync::relay_mode(Some(&url), Some(TOKEN.into())))
+        .bind()
+        .await
+        .unwrap();
+    timeout(WAIT, old.online()).await.unwrap();
+    let old_id = old.id().to_string();
+    let _router = iroh::protocol::Router::builder(old)
+        .accept(b"quiver/sync/1", Idle)
+        .spawn();
+    a.store
+        .add_peer(&Peer {
+            endpoint_id: old_id.clone(),
+            name: None,
+            relay: None,
+        })
+        .await
+        .unwrap();
+
+    a.sync.sync_now().await;
+
+    let status = a.sync.statuses().borrow().get(&old_id).cloned().unwrap();
+    assert_eq!(
+        status.error.as_deref(),
+        Some("the device runs another version of Quiver; update Quiver on both")
+    );
+}
