@@ -8,6 +8,9 @@ The release workflow uses the section for the tagged version as the GitHub Relea
 
 ### Added
 
+- The change queue syncs devices that are not on at the same time. Run `quiver-queue` next to your relay and enter its URL under **Settings → Sync → Queue**. When no other device is on, a device leaves its changes in the queue, and the others collect and merge them when they start. Each change is sealed for each member with that member's key, so the queue can't read your sets. An entry is deleted once every member has collected it, and expires after 90 days. See [Self-host a relay](docs/self-host-relay.md#run-the-change-queue).
+- Releases publish the change queue as a Docker image, `ghcr.io/piny4man/quiver-queue`, for amd64 and arm64, and as a Linux archive. `deploy/compose.yaml` runs the relay and the queue together with one token.
+- **Devices** shows when this device last synced with the change queue, or why it couldn't. `quiver peer sync` syncs with the queue first.
 - Paired devices form a sync group. Pair a new device with any one member, and it joins the whole group: it syncs with every member, including members that were off while it paired. Only the new device and the one you pair it with need to be on.
 - Every device lists every member under **Devices**.
 - The group shares a key that only members hold. A device that has not heard of a new member yet lets it sync when it proves it holds the key.

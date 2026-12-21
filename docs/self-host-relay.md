@@ -18,9 +18,11 @@ Always protect the relay with a token. Without one, anyone who finds the URL can
 
 ## Run it with Docker Compose
 
+To run the relay and the change queue together, use [`deploy/compose.yaml`](../deploy/compose.yaml), described under [Run the change queue](#run-the-change-queue). The rest of this section runs the relay alone.
+
 This setup is for a host that already has a reverse proxy with TLS, such as Caddy, Traefik, nginx or Coolify. The relay serves plain HTTP on port 3340, and the proxy serves it on `https://relay.example.com`.
 
-`Dockerfile`:
+[`deploy/relay/Dockerfile`](../deploy/relay/Dockerfile):
 
 ```dockerfile
 FROM rust:1-bookworm AS build
@@ -146,7 +148,72 @@ You can also pair from the command line, with the app closed. `quiver pair` prin
 
 The older `peer` commands are hidden from `quiver --help` but still work. `quiver peer list` shows the paired devices, `quiver peer remove <id>` removes one from the group, and `quiver peer sync` syncs once without the app and prints what it sent to and got from each device.
 
-Each set syncs as a whole. When two devices change the same set, the newer change wins, and the older one is lost. Deleted sets stay deleted on every device.
+Changes to different parts of a set are merged: a tab added on each device keeps both tabs. When two devices change the same thing differently, the set has a conflict, and you settle it once in the app or with `quiver conflicts`. Deleted sets stay deleted on every device.
+
+## Run the change queue
+
+Direct sync needs two devices on at the same time. The **change queue** covers the rest: a device that can't reach the others leaves its changes there, and each device collects what it missed when it starts. You can skip the queue, but then a change made on a laptop you then close reaches your other devices only once both are on together.
+
+The queue is `quiver-queue`, a small server you run next to the relay. It never sees your sets:
+
+- Each device seals every change for each other member, with that member's own key. The queue stores only those sealed bytes, plus device ids and times. It can't read names or URLs, and it never merges anything. The devices merge, the same way as in direct sync.
+- An entry is deleted once every device it was sealed for has collected it. Entries nobody collects expire after 90 days.
+- When you remove a device, the others tell the queue to stop holding entries for it, and they no longer seal new changes for it. It can't read what is sealed for the others.
+- The queue uses the relay's token. Anyone with the token can store entries and collect any device's entries, but can't open them, so keep the token secret as you would for the relay.
+
+A new device gets every set from the member it pairs with, so the queue holds only changes, never your whole collection.
+
+Each release publishes the queue as a Docker image, `ghcr.io/piny4man/quiver-queue`, for amd64 and arm64. Its tags are the version (`1.2.0`), the minor (`1.2`), the major (`1`) and `latest`. It keeps its database in the `/data` volume.
+
+### With the relay, in one compose file
+
+[`deploy/compose.yaml`](../deploy/compose.yaml) runs the relay and the queue together with one token. Copy the `deploy` folder to your server, set `RELAY_URL` in `compose.yaml`, then:
+
+```sh
+export QUIVER_TOKEN="$(openssl rand -base64 32)"
+docker compose up -d --build
+```
+
+Point your proxy at `iroh-relay:3340` and at `quiver-queue:3341`, each on its own name, such as `https://relay.example.com` and `https://queue.example.com`. The queue speaks plain HTTP and JSON, so it needs no WebSocket setup. In Coolify, set the domains to `https://relay.example.com:3340` and `https://queue.example.com:3341`, and add `QUIVER_TOKEN` as a secret.
+
+### Next to a relay you already run
+
+Add the queue service to your compose file, with the relay's token:
+
+```yaml
+services:
+  quiver-queue:
+    image: ghcr.io/piny4man/quiver-queue:1
+    environment:
+      QUIVER_QUEUE_TOKEN: ${IROH_RELAY_ACCESS_TOKEN}
+    expose:
+      - "3341"
+    volumes:
+      - queue-data:/data
+    restart: unless-stopped
+
+volumes:
+  queue-data:
+```
+
+### Without Docker
+
+Each release also has a `quiver-queue` archive for Linux, `quiver-queue-x86_64-unknown-linux-gnu.tar.xz` or `quiver-queue-aarch64-unknown-linux-gnu.tar.xz`. Unpack it, put `quiver-queue` somewhere such as `/usr/local/bin`, and run it as a systemd service behind a proxy that adds TLS. Set the variables below in the unit's environment file, with `QUIVER_QUEUE_DB` pointing at a file the service can write.
+
+To build it yourself, run `docker build -f deploy/queue/Dockerfile .` from the repository, or `cargo install --git https://github.com/piny4man/quiver quiver-queue`.
+
+### Settings
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `QUIVER_QUEUE_TOKEN` | The token devices send. Use the relay's. | required |
+| `QUIVER_QUEUE_BIND` | The address to listen on. | `0.0.0.0:3341` |
+| `QUIVER_QUEUE_DB` | The SQLite database file. | `quiver-queue.db` |
+| `QUIVER_QUEUE_MAX_AGE_DAYS` | Days before an uncollected entry expires. | `90` |
+
+### Point Quiver at the queue
+
+On each device, enter the queue URL under **Settings → Sync → Queue** and press **Save**. Under **Devices**, the **Change queue** row shows when this device last synced with the queue, or why it couldn't. `quiver peer sync` syncs with the queue first and prints what it sent and got.
 
 ## Do I need iroh-dns-server?
 

@@ -13,7 +13,7 @@ use quiver_core::{Peer, Store};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::service::{PeerStatus, SyncConfig, SyncService};
+use crate::service::{PeerStatus, QueueStatus, SyncConfig, SyncService};
 use crate::ticket::PairTicket;
 use crate::{EndpointKey, KeyringTokens};
 
@@ -55,6 +55,7 @@ struct Inner {
     running: Mutex<Option<Running>>,
     changes: watch::Sender<u64>,
     statuses: watch::Sender<HashMap<String, PeerStatus>>,
+    queue_status: watch::Sender<Option<QueueStatus>>,
     activity: watch::Sender<SyncActivity>,
 }
 
@@ -62,6 +63,7 @@ struct Running {
     service: SyncService,
     forward: JoinHandle<()>,
     forward_statuses: JoinHandle<()>,
+    forward_queue: JoinHandle<()>,
     forward_activity: JoinHandle<()>,
 }
 
@@ -94,6 +96,7 @@ impl SyncHost {
                 running: Mutex::new(None),
                 changes: watch::Sender::new(0),
                 statuses: watch::Sender::new(HashMap::new()),
+                queue_status: watch::Sender::new(None),
                 activity: watch::Sender::new(SyncActivity::Off),
             }),
         }
@@ -124,6 +127,9 @@ impl SyncHost {
             .sync_settings()
             .await
             .map_err(|e| e.to_string())?;
+        if !settings.enabled || settings.queue.is_none() {
+            self.inner.queue_status.send_replace(None);
+        }
         if !settings.enabled {
             return Ok(None);
         }
@@ -138,6 +144,7 @@ impl SyncHost {
             lan: self.inner.lan,
             every: self.inner.every,
             name: crate::device_name(),
+            queue: settings.queue,
         };
         let service = SyncService::start(self.inner.store.clone(), config)
             .await
@@ -148,6 +155,10 @@ impl SyncHost {
             service.statuses(),
             self.inner.statuses.clone(),
         ));
+        let forward_queue = tokio::spawn(forward_queue(
+            service.queue_status(),
+            self.inner.queue_status.clone(),
+        ));
         let forward_activity = tokio::spawn(forward_activity(
             service.syncing(),
             self.inner.activity.clone(),
@@ -156,6 +167,7 @@ impl SyncHost {
             service,
             forward,
             forward_statuses,
+            forward_queue,
             forward_activity,
         });
         Ok(Some(id))
@@ -204,6 +216,20 @@ impl SyncHost {
         self.inner.statuses.subscribe()
     }
 
+    /// How the last round with the change queue went, kept across restarts.
+    /// `None` while sync is off or no queue is set.
+    pub fn queue_status(&self) -> watch::Receiver<Option<QueueStatus>> {
+        self.inner.queue_status.subscribe()
+    }
+
+    /// Fetches from and sends to the change queue now. `None` while sync is
+    /// off or no queue is set.
+    pub async fn sync_queue_now(&self) -> Option<Result<crate::queue::QueueSynced, String>> {
+        let running = self.inner.running.lock().await;
+        let result = running.as_ref()?.service.sync_queue_now().await?;
+        Some(result.map_err(|e| e.to_string()))
+    }
+
     /// Whether sync is off, waiting, running or failed to start.
     pub fn activity(&self) -> watch::Receiver<SyncActivity> {
         self.inner.activity.subscribe()
@@ -219,6 +245,7 @@ impl Running {
     async fn stop(self) {
         self.forward.abort();
         self.forward_statuses.abort();
+        self.forward_queue.abort();
         self.forward_activity.abort();
         self.service.shutdown().await;
     }
@@ -249,6 +276,31 @@ async fn forward_statuses(
                     changed = true;
                 }
             }
+            changed
+        });
+        if from.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Copies each service's queue status into the host's. A service that has not
+/// reached the queue yet keeps the time of the last service's round.
+async fn forward_queue(
+    mut from: watch::Receiver<Option<QueueStatus>>,
+    to: watch::Sender<Option<QueueStatus>>,
+) {
+    loop {
+        let now = from.borrow_and_update().clone();
+        to.send_if_modified(|status| {
+            let next = now.map(|mut now| {
+                if now.last_sync.is_none() {
+                    now.last_sync = status.as_ref().and_then(|s| s.last_sync);
+                }
+                now
+            });
+            let changed = *status != next;
+            *status = next;
             changed
         });
         if from.changed().await.is_err() {

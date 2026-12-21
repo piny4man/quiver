@@ -206,6 +206,9 @@ pub struct SyncSettings {
     pub enabled: bool,
     /// The user's own iroh relay. `None` means devices sync only on the same network.
     pub relay: Option<Url>,
+    /// The user's own change queue, which holds encrypted changes for devices
+    /// that are off. `None` means devices sync only while both are on.
+    pub queue: Option<Url>,
 }
 
 /// Per-machine launch settings. Never synced: they live in the local `meta` table.

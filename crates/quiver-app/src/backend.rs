@@ -12,7 +12,9 @@ use quiver_core::{
     TabEntry, TabSet,
 };
 use quiver_launch::{Environment, Window};
-use quiver_sync::{KeyringTokens, PairTicket, PeerStatus, SyncActivity, SyncHost, TokenError};
+use quiver_sync::{
+    KeyringTokens, PairTicket, PeerStatus, QueueStatus, SyncActivity, SyncHost, TokenError,
+};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use url::Url;
@@ -117,6 +119,8 @@ pub trait Backend {
     fn device_statuses(&self) -> DeviceStatuses;
     /// Whether sync is off, waiting, running or failed to start.
     fn sync_activity(&self) -> watch::Receiver<SyncActivity>;
+    /// How the last round with the change queue went; `None` with no queue set.
+    fn queue_status(&self) -> watch::Receiver<Option<QueueStatus>>;
     /// Makes a one-time ticket for another device to pair with this one.
     fn invite(&self) -> PairFuture;
     /// Pairs with the device that made `ticket`. Resolves to its name.
@@ -359,6 +363,10 @@ impl Backend for StoreBackend {
 
     fn sync_activity(&self) -> watch::Receiver<SyncActivity> {
         self.sync.activity()
+    }
+
+    fn queue_status(&self) -> watch::Receiver<Option<QueueStatus>> {
+        self.sync.queue_status()
     }
 
     fn invite(&self) -> PairFuture {
@@ -630,6 +638,7 @@ mod tests {
         let settings = SyncSettings {
             enabled: true,
             relay: Some("https://relay.example/".parse().unwrap()),
+            queue: Some("https://queue.example/".parse().unwrap()),
         };
 
         backend.save_sync(&settings, None).unwrap();

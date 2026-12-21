@@ -1,5 +1,6 @@
 //! Settings → Sync → Devices: the paired devices, how the last sync with each
-//! went, and one-time tickets to pair a new one.
+//! went, whether the change queue is reachable, and one-time tickets to pair
+//! a new one.
 //!
 //! Pairing is two steps on two screens: "Add a device" here makes a ticket,
 //! and the other device pastes it into "Pair". Both then sync with each other.
@@ -8,7 +9,7 @@ use std::rc::Rc;
 
 use chrono::{DateTime, Utc};
 use freya::prelude::*;
-use quiver_sync::PeerStatus;
+use quiver_sync::{PeerStatus, QueueStatus};
 
 use crate::backend::{Backend, Device};
 use crate::icons::{Icon, IconButton};
@@ -61,6 +62,10 @@ impl Component for DevicesSection {
             let backend = backend.clone();
             move || backend.devices()
         });
+        let mut queue = use_state({
+            let backend = backend.clone();
+            move || backend.queue_status().borrow().clone()
+        });
         let mut invite = use_state(|| Invite::Hidden);
         let mut ticket = use_state(String::new);
         let mut pairing = use_state(|| Pairing::Idle);
@@ -76,6 +81,19 @@ impl Component for DevicesSection {
                 async move {
                     while statuses.changed().await.is_ok() {
                         devices.set(backend.devices());
+                    }
+                }
+            }
+        });
+
+        use_future({
+            let backend = backend.clone();
+            move || {
+                let mut status = backend.queue_status();
+                async move {
+                    while status.changed().await.is_ok() {
+                        let now = status.borrow_and_update().clone();
+                        queue.set(now);
                     }
                 }
             }
@@ -205,6 +223,23 @@ impl Component for DevicesSection {
                     .into_element(),
             ],
         };
+        let queue_row = queue.read().clone().map(|status| {
+            let (line, failed) = queue_line(&status, now);
+            rect()
+                .width(Size::fill())
+                .spacing(GAP_TIGHT)
+                .child("Change queue")
+                .child(
+                    label()
+                        .caption()
+                        .color(if failed {
+                            colors.error
+                        } else {
+                            colors.text_secondary
+                        })
+                        .text(line),
+                )
+        });
         let offer =
             match invite.read().clone() {
                 Invite::Hidden => Button::new()
@@ -250,6 +285,7 @@ impl Component for DevicesSection {
             .spacing(GAP_SECTION)
             .child(label().subtitle().text("Devices"))
             .children(rows)
+            .maybe_child(queue_row)
             .child(offer)
             .child(
                 rect()
@@ -451,6 +487,15 @@ fn display_name(device: &Device) -> String {
         Some(name) => name.clone(),
         None => format!("Device {}", device.id.chars().take(8).collect::<String>()),
     }
+}
+
+/// How the last round with the change queue went, and whether it failed.
+fn queue_line(status: &QueueStatus, now: DateTime<Utc>) -> (String, bool) {
+    let as_peer = PeerStatus {
+        last_sync: status.last_sync,
+        error: status.error.clone(),
+    };
+    status_line(&as_peer, now)
 }
 
 /// How the last sync with a device went, and whether it failed.

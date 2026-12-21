@@ -8,5 +8,5 @@ pub use model::{
     BrowserKind, DeviceId, GroupKey, LaunchSettings, LaunchTarget, Member, NewTabSet, Peer,
     SyncSettings, TabEntry, TabSet,
 };
-pub use replica::{Clock, Conflict, Dot, Keep, Replica};
+pub use replica::{Clock, Conflict, Delivered, Dot, Keep, Replica};
 pub use store::{Error, SetConflicts, Store};

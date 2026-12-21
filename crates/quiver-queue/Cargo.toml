@@ -1,0 +1,28 @@
+[package]
+name = "quiver-queue"
+version.workspace = true
+edition.workspace = true
+description = "Quiver change queue: holds encrypted changes for devices that are off"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+# A server you run next to your relay. Releases ship it as its own archive,
+# with no installer: it runs as a service or from the Docker image.
+[package.metadata.dist]
+installers = []
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+blake3.workspace = true
+data-encoding.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "signal", "time"] }
+
+[dev-dependencies]
+http-body-util = "0.1.3"
+tempfile.workspace = true
+tower = { version = "0.5.3", features = ["util"] }
