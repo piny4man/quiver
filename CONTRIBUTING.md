@@ -63,6 +63,8 @@ People keep sets with hundreds of tabs, so the app must stay fast with long list
 
 The `Release` workflow builds x86_64 and aarch64 with [dist](https://opensource.axo.dev/cargo-dist/). It publishes a GitHub Release with the tarballs, checksums and the installer, and uses the version's changelog section as the release notes. The tag must match the version in `Cargo.toml`.
 
+The same tag runs the `Queue image` workflow, which builds `deploy/queue/Dockerfile` on amd64 and arm64 runners and pushes `ghcr.io/piny4man/quiver-queue` with the version, minor, major and `latest` tags. The first push creates a private package: make it public once under the package's settings on GitHub. Pull requests that touch the queue build the image without pushing it.
+
 To preview the release notes before you tag, run `dist manifest --tag v1.1.0`.
 
 After changing `dist-workspace.toml`, run `dist generate` to refresh `.github/workflows/release.yml`.

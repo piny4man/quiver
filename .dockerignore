@@ -1,0 +1,7 @@
+# Only the sources go into Docker builds.
+target
+.git
+.github
+.codegraph
+docs
+deploy

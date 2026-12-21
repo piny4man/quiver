@@ -46,6 +46,7 @@ impl Device {
             lan: false,
             every: Duration::from_secs(3600),
             name: self.name.into(),
+            queue: None,
         };
         let sync = SyncService::start(self.store.clone(), config)
             .await

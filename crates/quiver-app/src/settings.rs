@@ -13,7 +13,7 @@ use crate::sync::SyncPanel;
 /// A section of the Settings page, with what it shows as it was read.
 #[derive(Clone, PartialEq)]
 pub enum Section {
-    Sync(SyncState),
+    Sync(Box<SyncState>),
     /// The launch settings, as saved.
     Browsers(LaunchSettings),
     About,
@@ -92,7 +92,7 @@ impl Component for SettingsPage {
                 .child(kind.title())
         });
         let body = match self.section.clone() {
-            Section::Sync(state) => SyncPanel::new(state).into_element(),
+            Section::Sync(state) => SyncPanel::new(*state).into_element(),
             Section::Browsers(settings) => {
                 BrowsersPanel::new(settings, self.installed.clone()).into_element()
             }

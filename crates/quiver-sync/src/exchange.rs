@@ -13,7 +13,8 @@
 //! 5. Merge what arrived. Changes made apart are combined; values both sides
 //!    changed differently stay as conflicts until someone settles them.
 //! 6. Close the sending side and wait for the peer to close too. The peer
-//!    closes only after step 5, so once this returns both sides are done.
+//!    closes only after step 5, so once this returns both sides are done,
+//!    and the change queue knows not to send the peer what it now has.
 //!    If the connection drops here instead, the merge has already happened:
 //!    [`ExchangeError::Unconfirmed`] carries what it did.
 //!
@@ -96,9 +97,10 @@ where
         read_message::<_, Vec<serde_json::Value>>(&mut recv)
     );
     wrote?;
-    let theirs = crate::group::clean_members(theirs?);
+    let their_members = crate::group::clean_members(theirs?);
+    let theirs = &their_members;
     let mut done = Exchanged {
-        members: store.merge_members(&theirs, me).await?,
+        members: store.merge_members(theirs, me).await?,
         ..Exchanged::default()
     };
     let removes_me = theirs.iter().any(|m| m.endpoint_id == me && m.removed);
@@ -127,7 +129,8 @@ where
         read_message::<_, Vec<(Uuid, Clock)>>(&mut recv)
     );
     wrote?;
-    let theirs: HashMap<Uuid, Clock> = theirs?.into_iter().collect();
+    let their_clocks = theirs?;
+    let theirs: HashMap<Uuid, Clock> = their_clocks.iter().cloned().collect();
 
     let mut outgoing = Vec::new();
     for (id, clock) in &ours {
@@ -165,9 +168,17 @@ where
         Ok::<_, std::io::Error>(())
     }
     .await;
-    confirmed
-        .map(|()| done)
-        .map_err(|_| ExchangeError::Unconfirmed(done))
+    if confirmed.is_err() {
+        return Err(ExchangeError::Unconfirmed(done));
+    }
+    // The peer now has what either side had when they swapped clocks.
+    let mut delivered = store.delivered(remote).await?;
+    delivered.note(&ours);
+    delivered.note(&their_clocks);
+    delivered.note_members(&members);
+    delivered.note_members(&their_members);
+    store.save_delivered(remote, &delivered).await?;
+    Ok(done)
 }
 
 pub(crate) async fn write_message<W, T>(send: &mut W, value: &T) -> Result<(), ExchangeError>

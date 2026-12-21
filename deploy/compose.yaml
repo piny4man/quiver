@@ -1,0 +1,37 @@
+# The relay and the change queue for Quiver sync.
+#
+# 1. Set RELAY_URL below to your relay's public URL.
+# 2. export QUIVER_TOKEN="$(openssl rand -base64 32)"
+# 3. docker compose up -d --build
+#
+# Point your reverse proxy at iroh-relay:3340 (it must pass WebSocket
+# upgrades) and at quiver-queue:3341, each on its own HTTPS name.
+# See docs/self-host-relay.md.
+
+services:
+  iroh-relay:
+    build:
+      context: relay
+      args:
+        # The public URL devices dial, with a trailing slash.
+        RELAY_URL: https://relay.example.com/
+    environment:
+      IROH_RELAY_ACCESS_TOKEN: ${QUIVER_TOKEN:?set QUIVER_TOKEN}
+      RUST_LOG: info
+    expose:
+      - "3340"
+    restart: unless-stopped
+
+  quiver-queue:
+    image: ghcr.io/piny4man/quiver-queue:1
+    environment:
+      # Devices send the relay's token to the queue too.
+      QUIVER_QUEUE_TOKEN: ${QUIVER_TOKEN:?set QUIVER_TOKEN}
+    expose:
+      - "3341"
+    volumes:
+      - queue-data:/data
+    restart: unless-stopped
+
+volumes:
+  queue-data:

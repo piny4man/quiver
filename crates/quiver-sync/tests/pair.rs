@@ -28,6 +28,7 @@ async fn device(relay: &Url, name: &str) -> Device {
         lan: false,
         every: Duration::from_secs(3600),
         name: name.into(),
+        queue: None,
     };
     let sync = SyncService::start(store.clone(), config).await.unwrap();
     timeout(WAIT, sync.online()).await.unwrap();

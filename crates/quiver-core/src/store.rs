@@ -19,12 +19,13 @@ use crate::model::{
     BrowserKind, DeviceId, GroupKey, LaunchSettings, LaunchTarget, Member, NewTabSet, Peer,
     SyncSettings, TabEntry, TabSet,
 };
-use crate::replica::{Clock, Conflict, Keep, Replica};
+use crate::replica::{Clock, Conflict, Delivered, Keep, Replica};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 const SYNC_ENABLED: &str = "sync.enabled";
 const SYNC_RELAY_URL: &str = "sync.relay_url";
+const SYNC_QUEUE_URL: &str = "sync.queue_url";
 const LAUNCH_XDG_OPEN_FALLBACK: &str = "launch.xdg_open_fallback";
 
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +46,8 @@ pub enum Error {
     NoConflicts(Uuid),
     #[error("relay URL must start with http:// or https://")]
     RelayScheme,
+    #[error("queue URL must start with http:// or https://")]
+    QueueScheme,
 }
 
 /// A set as this device shows it, and what still waits to be settled.
@@ -474,6 +477,45 @@ impl Store {
         Ok(take)
     }
 
+    /// What `member` already has from this device. Empty for a member never
+    /// sent anything.
+    pub async fn delivered(&self, member: &str) -> Result<Delivered> {
+        let row: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT clocks, members FROM queue_delivered WHERE endpoint_id = ?")
+                .bind(member)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((clocks, members)) = row else {
+            return Ok(Delivered::default());
+        };
+        let clocks = serde_json::from_str(&clocks)
+            .map_err(|e| Error::Corrupt(format!("delivered clocks for {member}: {e}")))?;
+        let members = members
+            .map(|members| serde_json::from_str(&members))
+            .transpose()
+            .map_err(|e| Error::Corrupt(format!("delivered members for {member}: {e}")))?
+            .unwrap_or_default();
+        Ok(Delivered { clocks, members })
+    }
+
+    /// Replaces what `member` is known to have.
+    pub async fn save_delivered(&self, member: &str, delivered: &Delivered) -> Result<()> {
+        let clocks = serde_json::to_string(&delivered.clocks)
+            .map_err(|e| Error::Corrupt(format!("delivered clocks for {member}: {e}")))?;
+        let members = serde_json::to_string(&delivered.members)
+            .map_err(|e| Error::Corrupt(format!("delivered members for {member}: {e}")))?;
+        sqlx::query(
+            "INSERT INTO queue_delivered (endpoint_id, clocks, members) VALUES (?, ?, ?)
+             ON CONFLICT (endpoint_id) DO UPDATE SET clocks = excluded.clocks, members = excluded.members",
+        )
+        .bind(member)
+        .bind(clocks)
+        .bind(members)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// This machine's launch settings. The `xdg-open` fallback is off when
     /// never saved.
     pub async fn launch_settings(&self) -> Result<LaunchSettings> {
@@ -499,9 +541,10 @@ impl Store {
     /// This machine's sync settings. Off when never saved.
     pub async fn sync_settings(&self) -> Result<SyncSettings> {
         let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT key, value FROM meta WHERE key IN (?, ?)")
+            sqlx::query_as("SELECT key, value FROM meta WHERE key IN (?, ?, ?)")
                 .bind(SYNC_ENABLED)
                 .bind(SYNC_RELAY_URL)
+                .bind(SYNC_QUEUE_URL)
                 .fetch_all(&self.pool)
                 .await?;
 
@@ -510,9 +553,13 @@ impl Store {
             match key.as_str() {
                 SYNC_ENABLED => settings.enabled = value == "1",
                 _ => {
-                    let url = Url::parse(&value)
-                        .map_err(|e| Error::Corrupt(format!("{SYNC_RELAY_URL}: {e}")))?;
-                    settings.relay = Some(url);
+                    let url =
+                        Url::parse(&value).map_err(|e| Error::Corrupt(format!("{key}: {e}")))?;
+                    if key == SYNC_QUEUE_URL {
+                        settings.queue = Some(url);
+                    } else {
+                        settings.relay = Some(url);
+                    }
                 }
             }
         }
@@ -526,6 +573,11 @@ impl Store {
         {
             return Err(Error::RelayScheme);
         }
+        if let Some(queue) = &settings.queue
+            && !matches!(queue.scheme(), "http" | "https")
+        {
+            return Err(Error::QueueScheme);
+        }
 
         let mut tx = self.pool.begin().await?;
         sqlx::query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
@@ -533,19 +585,24 @@ impl Store {
             .bind(if settings.enabled { "1" } else { "0" })
             .execute(&mut *tx)
             .await?;
-        match &settings.relay {
-            Some(relay) => {
-                sqlx::query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
-                    .bind(SYNC_RELAY_URL)
-                    .bind(relay.as_str())
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            None => {
-                sqlx::query("DELETE FROM meta WHERE key = ?")
-                    .bind(SYNC_RELAY_URL)
-                    .execute(&mut *tx)
-                    .await?;
+        for (key, url) in [
+            (SYNC_RELAY_URL, &settings.relay),
+            (SYNC_QUEUE_URL, &settings.queue),
+        ] {
+            match url {
+                Some(url) => {
+                    sqlx::query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+                        .bind(key)
+                        .bind(url.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                None => {
+                    sqlx::query("DELETE FROM meta WHERE key = ?")
+                        .bind(key)
+                        .execute(&mut *tx)
+                        .await?;
+                }
             }
         }
         tx.commit().await?;

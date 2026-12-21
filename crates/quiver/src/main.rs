@@ -304,6 +304,7 @@ async fn start_sync(store: &Store) -> Result<SyncService> {
         lan: true,
         every: Duration::from_secs(3600),
         name: quiver_sync::device_name(),
+        queue: settings.queue.clone(),
     };
     let service = SyncService::start(store.clone(), config)
         .await
@@ -317,9 +318,34 @@ async fn start_sync(store: &Store) -> Result<SyncService> {
 
 async fn sync_once(store: &Store) -> Result<()> {
     let service = start_sync(store).await?;
+    let queued = service.sync_queue_now().await;
     let report = service.sync_now().await;
     service.shutdown().await;
-    print_report(report)
+    let queue_failed = match &queued {
+        Some(result) => {
+            println!("{}", queue_line(result));
+            result.is_err()
+        }
+        None => false,
+    };
+    print_report(report)?;
+    if queue_failed {
+        return Err("the change queue did not sync".into());
+    }
+    Ok(())
+}
+
+/// One line on a round with the change queue.
+fn queue_line(
+    result: &std::result::Result<quiver_sync::queue::QueueSynced, quiver_sync::queue::QueueError>,
+) -> String {
+    match result {
+        Ok(done) => format!(
+            "queue  sent {}, got {}, rejected {}, waiting {}",
+            done.uploaded, done.applied, done.rejected, done.waiting
+        ),
+        Err(e) => format!("queue  {}", e.summary()),
+    }
 }
 
 async fn pair(store: &Store, ticket: Option<&str>) -> Result<()> {
@@ -781,4 +807,34 @@ fn uninstall(purge: bool) -> Result<()> {
 fn clear_keyring() -> std::result::Result<(), quiver_sync::TokenError> {
     KeyringTokens::open()?.clear()?;
     EndpointKey::open()?.clear()
+}
+
+#[cfg(test)]
+mod tests {
+    use quiver_sync::queue::{QueueError, QueueSynced};
+
+    use super::queue_line;
+
+    #[test]
+    fn a_queue_round_says_what_it_moved() {
+        let done = QueueSynced {
+            uploaded: 2,
+            applied: 3,
+            rejected: 1,
+            waiting: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            queue_line(&Ok(done)),
+            "queue  sent 2, got 3, rejected 1, waiting 4"
+        );
+    }
+
+    #[test]
+    fn a_failed_queue_round_says_why() {
+        assert_eq!(
+            queue_line(&Err(QueueError::Unreachable("refused".into()))),
+            "queue  offline or out of reach"
+        );
+    }
 }

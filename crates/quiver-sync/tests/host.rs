@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use iroh::{EndpointId, SecretKey};
 use quiver_core::{NewTabSet, Peer, Store, SyncSettings};
+use quiver_queue::{Config, Queue};
 use quiver_sync::{Credentials, LoadCredentials, SyncActivity, SyncHost};
 use tokio::time::timeout;
 use url::Url;
@@ -41,6 +42,7 @@ async fn turn_on(device: &Device, relay: &Url) {
         .set_sync_settings(&SyncSettings {
             enabled: true,
             relay: Some(relay.clone()),
+            queue: None,
         })
         .await
         .unwrap();
@@ -148,6 +150,7 @@ async fn turning_sync_off_stops_the_service() {
         .set_sync_settings(&SyncSettings {
             enabled: false,
             relay: Some(url.clone()),
+            queue: None,
         })
         .await
         .unwrap();
@@ -170,6 +173,7 @@ async fn missing_credentials_are_reported() {
         .set_sync_settings(&SyncSettings {
             enabled: true,
             relay: None,
+            queue: None,
         })
         .await
         .unwrap();
@@ -252,4 +256,88 @@ async fn activity_is_idle_between_syncs() {
         .await
         .expect("no peers, so nothing runs")
         .unwrap();
+}
+
+/// A queue server in process that wants `TOKEN`, as the relay does.
+async fn queue_server() -> Url {
+    let queue = Queue::open_in_memory(Config {
+        token: TOKEN.into(),
+        max_age: Duration::from_secs(90 * 24 * 60 * 60),
+    })
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let router = queue.router();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    url
+}
+
+async fn turn_on_with_queue(device: &Device, queue: Option<&Url>) {
+    device
+        .store
+        .set_sync_settings(&SyncSettings {
+            enabled: true,
+            relay: None,
+            queue: queue.cloned(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_queue_status_outlives_a_restart_and_clears_without_a_queue() {
+    let queue = queue_server().await;
+    let a = device().await;
+    turn_on_with_queue(&a, Some(&queue)).await;
+    let mut status = a.host.queue_status();
+    assert_eq!(*status.borrow(), None);
+
+    a.host.apply().await.unwrap();
+    let first = timeout(
+        WAIT,
+        status.wait_for(|s| s.as_ref().is_some_and(|s| s.last_sync.is_some())),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone()
+    .unwrap();
+    assert_eq!(first.error, None);
+
+    // The restarted service has not synced yet, but the host keeps the time.
+    a.host.apply().await.unwrap();
+    assert!(a.host.queue_status().borrow().as_ref().unwrap().last_sync >= first.last_sync);
+
+    turn_on_with_queue(&a, None).await;
+    a.host.apply().await.unwrap();
+    assert_eq!(*a.host.queue_status().borrow(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_round_brings_changes_through_the_host() {
+    let queue = queue_server().await;
+    let a = device().await;
+    let b = device().await;
+    trust(&a, &b).await;
+    trust(&b, &a).await;
+    turn_on_with_queue(&a, Some(&queue)).await;
+    turn_on_with_queue(&b, Some(&queue)).await;
+
+    create(&a.store, "Work").await;
+    a.host.apply().await.unwrap();
+    let mut status = a.host.queue_status();
+    timeout(
+        WAIT,
+        status.wait_for(|s| s.as_ref().is_some_and(|s| s.last_sync.is_some())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    a.host.stop().await;
+
+    let mut changes = b.host.changes();
+    b.host.apply().await.unwrap();
+    a_change(&mut changes).await;
+    assert_eq!(names(&b.store).await, ["Work"]);
 }

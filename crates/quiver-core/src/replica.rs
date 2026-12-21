@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use crate::model::{BrowserKind, DeviceId, LaunchTarget, TabEntry, TabSet};
+use crate::model::{BrowserKind, DeviceId, LaunchTarget, Member, TabEntry, TabSet};
 use crate::store::Error;
 
 /// One write: the `counter`-th change this device made to the set.
@@ -61,7 +61,8 @@ impl Clock {
         }
     }
 
-    fn join(&self, other: &Clock) -> Clock {
+    /// Every write either clock has seen.
+    pub fn join(&self, other: &Clock) -> Clock {
         let mut out = self.0.clone();
         for (device, seen) in &other.0 {
             let entry = out.entry(*device).or_default();
@@ -69,6 +70,54 @@ impl Clock {
         }
         Clock(out)
     }
+}
+
+/// What one member already has from this device through the change queue
+/// or a direct sync: each set's clock, and each member record's version.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delivered {
+    pub clocks: BTreeMap<Uuid, Clock>,
+    /// Endpoint id to `(version, removed)` of the member records it has.
+    pub members: BTreeMap<String, (u64, bool)>,
+}
+
+impl Delivered {
+    /// Whether the member has every write in `clock` for set `id`.
+    pub fn covers(&self, id: Uuid, clock: &Clock) -> bool {
+        self.clocks.get(&id).is_some_and(|seen| clock.le(seen))
+    }
+
+    /// Records that the member now has `clocks`, keeping what it had.
+    pub fn note<'a>(&mut self, clocks: impl IntoIterator<Item = &'a (Uuid, Clock)>) {
+        for (id, clock) in clocks {
+            let seen = self.clocks.entry(*id).or_default();
+            *seen = seen.join(clock);
+        }
+    }
+
+    /// Whether the member has `member`'s record, or one that wins over it.
+    pub fn has_member(&self, member: &Member) -> bool {
+        self.members
+            .get(&member.endpoint_id)
+            .is_some_and(|stamp| !wins(member, *stamp))
+    }
+
+    /// Records that the member now has these member records, keeping newer
+    /// ones it had.
+    pub fn note_members<'a>(&mut self, members: impl IntoIterator<Item = &'a Member>) {
+        for member in members {
+            if !self.has_member(member) {
+                self.members
+                    .insert(member.endpoint_id.clone(), (member.version, member.removed));
+            }
+        }
+    }
+}
+
+/// Whether `member` wins over the record stamped `(version, removed)`, the
+/// same rule [`crate::Store::merge_members`] keeps.
+fn wins(member: &Member, (version, removed): (u64, bool)) -> bool {
+    member.version > version || (member.version == version && member.removed && !removed)
 }
 
 /// What a conflict is about, with this device's value and the other one.

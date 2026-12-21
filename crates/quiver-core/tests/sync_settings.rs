@@ -15,7 +15,8 @@ async fn sync_is_off_with_no_relay_by_default() {
         settings,
         SyncSettings {
             enabled: false,
-            relay: None
+            relay: None,
+            queue: None,
         }
     );
 }
@@ -27,6 +28,7 @@ async fn saved_settings_persist_across_reopen() {
     let wanted = SyncSettings {
         enabled: true,
         relay: relay("https://relay.example.com/"),
+        queue: None,
     };
 
     {
@@ -44,10 +46,12 @@ async fn saving_again_replaces_and_can_clear_the_relay() {
     let first = SyncSettings {
         enabled: true,
         relay: relay("https://a.example.com/"),
+        queue: None,
     };
     let second = SyncSettings {
         enabled: false,
         relay: None,
+        queue: None,
     };
 
     store.set_sync_settings(&first).await.unwrap();
@@ -62,12 +66,14 @@ async fn relay_must_be_http_or_https() {
     let saved = SyncSettings {
         enabled: true,
         relay: relay("https://ok.example.com/"),
+        queue: None,
     };
     store.set_sync_settings(&saved).await.unwrap();
 
     let bad = SyncSettings {
         enabled: true,
         relay: relay("ftp://relay.example.com/"),
+        queue: None,
     };
     let result = store.set_sync_settings(&bad).await;
 

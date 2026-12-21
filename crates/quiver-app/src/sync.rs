@@ -1,5 +1,6 @@
-//! Settings → Sync: turn sync on, point Quiver at the user's own relay, keep
-//! its token in the system keyring and test the connection.
+//! Settings → Sync: turn sync on, point Quiver at the user's own relay and,
+//! optionally, change queue, keep their token in the system keyring and test
+//! the connection.
 //!
 //! Only "Test connection" touches the network, and only when pressed.
 
@@ -85,6 +86,14 @@ impl Component for SyncPanel {
                 .map(Url::to_string)
                 .unwrap_or_default()
         });
+        let queue = use_state(|| {
+            self.state
+                .settings
+                .queue
+                .as_ref()
+                .map(Url::to_string)
+                .unwrap_or_default()
+        });
         let mut token = use_state(String::new);
         let mut step = use_state(|| TokenStep::of(&self.state.token));
         let mut feedback = use_state(|| None::<Feedback>);
@@ -101,13 +110,16 @@ impl Component for SyncPanel {
         let mut save = {
             let backend = backend.clone();
             move || {
-                let relay = match parse_relay(&relay.peek()) {
-                    Ok(relay) => relay,
+                let urls = parse_url(&relay.peek(), "relay")
+                    .and_then(|relay| Ok((relay, parse_url(&queue.peek(), "queue")?)));
+                let (relay, queue) = match urls {
+                    Ok(urls) => urls,
                     Err(e) => return feedback.set(Some(Feedback::Error(e))),
                 };
                 let settings = SyncSettings {
                     enabled: *enabled.peek(),
                     relay,
+                    queue,
                 };
                 let new_token = typed_token();
                 match backend.save_sync(&settings, new_token.as_deref()) {
@@ -127,7 +139,11 @@ impl Component for SyncPanel {
             let mut save = save.clone();
             move |_: Event<PressEventData>| save()
         };
-        let on_relay_submit = move |_: String| save();
+        let on_relay_submit = {
+            let mut save = save.clone();
+            move |_: String| save()
+        };
+        let on_queue_submit = move |_: String| save();
         let on_change_token = move |_: Event<PressEventData>| step.set(TokenStep::Change);
         let on_keep_token = move |_: Event<PressEventData>| {
             token.set(String::new());
@@ -151,7 +167,7 @@ impl Component for SyncPanel {
             }
         };
         let on_test = move |_: Event<PressEventData>| {
-            let url = match parse_relay(&relay.peek()) {
+            let url = match parse_url(&relay.peek(), "relay") {
                 Ok(Some(url)) => url,
                 Ok(None) => {
                     return feedback.set(Some(Feedback::Error("Enter a relay URL to test".into())));
@@ -188,7 +204,7 @@ impl Component for SyncPanel {
         let on = *enabled.read() && keyring_ok;
         let changing = shown_step == TokenStep::Change;
         let explainer = if on {
-            "Quiver syncs only through the relay below. Without a relay, devices sync only on the same network."
+            "Quiver syncs only through the relay and queue below. Without a relay, devices sync only on the same network."
         } else {
             "Sync is off. Quiver makes no network connections."
         };
@@ -306,6 +322,19 @@ impl Component for SyncPanel {
                         .on_submit(on_relay_submit),
                 ))
                 .child(token_row)
+                .child(field_row(
+                    "Queue",
+                    colors.text_secondary,
+                    Input::new(queue)
+                        .placeholder("https://queue.example.com (optional)")
+                        .width(Size::fill())
+                        .on_pre_key_down(crate::shortcuts::field_keys)
+                        .on_submit(on_queue_submit),
+                ))
+                .child(caption(
+                    "Devices that are not on at the same time sync through the change queue. \
+                     It keeps only sealed changes and uses the relay token.",
+                ))
             })
             .maybe(keyring_ok, |el| {
                 el.child(
@@ -351,8 +380,9 @@ fn keyring_warning(why: &str, accent: Color, text: Color) -> impl IntoElement {
         )))
 }
 
-/// The relay URL as typed: empty means no relay; a bare host means https.
-fn parse_relay(raw: &str) -> Result<Option<Url>, String> {
+/// A server URL as typed: empty means none; a bare host means https. `what`
+/// names the server in errors.
+fn parse_url(raw: &str, what: &str) -> Result<Option<Url>, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(None);
@@ -362,10 +392,10 @@ fn parse_relay(raw: &str) -> Result<Option<Url>, String> {
     } else {
         format!("https://{raw}")
     };
-    let url = Url::parse(&full).map_err(|e| format!("invalid relay URL: {e}"))?;
+    let url = Url::parse(&full).map_err(|e| format!("invalid {what} URL: {e}"))?;
     match url.scheme() {
         "http" | "https" => Ok(Some(url)),
-        _ => Err("relay URL must start with http:// or https://".into()),
+        _ => Err(format!("{what} URL must start with http:// or https://")),
     }
 }
 
@@ -375,29 +405,31 @@ mod tests {
 
     #[test]
     fn a_bare_host_means_https() {
-        let url = parse_relay(" relay.example.com ").unwrap().unwrap();
+        let url = parse_url(" relay.example.com ", "relay").unwrap().unwrap();
         assert_eq!(url.as_str(), "https://relay.example.com/");
     }
 
     #[test]
     fn empty_means_no_relay() {
-        assert_eq!(parse_relay("  "), Ok(None));
+        assert_eq!(parse_url("  ", "relay"), Ok(None));
     }
 
     #[test]
     fn plain_http_is_allowed_for_a_local_relay() {
-        let url = parse_relay("http://192.168.1.5:3340").unwrap().unwrap();
+        let url = parse_url("http://192.168.1.5:3340", "relay")
+            .unwrap()
+            .unwrap();
         assert_eq!(url.as_str(), "http://192.168.1.5:3340/");
     }
 
     #[test]
     fn other_schemes_and_garbage_are_refused() {
         assert_eq!(
-            parse_relay("ftp://relay.example.com"),
+            parse_url("ftp://relay.example.com", "relay"),
             Err("relay URL must start with http:// or https://".into())
         );
         assert!(
-            parse_relay("https://")
+            parse_url("https://", "relay")
                 .unwrap_err()
                 .starts_with("invalid relay URL")
         );

@@ -249,7 +249,7 @@ impl App for QuiverApp {
                 let section = match kind {
                     SectionKind::Sync => backend
                         .sync_state()
-                        .map(Section::Sync)
+                        .map(|state| Section::Sync(Box::new(state)))
                         .map_err(|e| format!("Could not read sync settings: {e}")),
                     SectionKind::Browsers => backend
                         .launch_settings()
@@ -827,7 +827,7 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use quiver_sync::{PeerStatus, SyncActivity};
+    use quiver_sync::{PeerStatus, QueueStatus, SyncActivity};
 
     use super::*;
     use crate::backend::SyncState;
@@ -860,6 +860,7 @@ mod tests {
         /// The paired devices.
         devices: RefCell<Vec<Device>>,
         statuses: tokio::sync::watch::Sender<HashMap<String, PeerStatus>>,
+        queue: tokio::sync::watch::Sender<Option<QueueStatus>>,
         activity: tokio::sync::watch::Sender<SyncActivity>,
         /// What `invite` resolves to.
         ticket: Result<String, String>,
@@ -936,6 +937,7 @@ mod tests {
                 relay_result: Ok(Duration::from_millis(120)),
                 devices: RefCell::default(),
                 statuses: tokio::sync::watch::Sender::new(HashMap::new()),
+                queue: tokio::sync::watch::Sender::new(None),
                 activity: tokio::sync::watch::Sender::new(SyncActivity::Off),
                 ticket: Ok(TICKET.into()),
                 joined: RefCell::default(),
@@ -1060,6 +1062,10 @@ mod tests {
 
         fn sync_activity(&self) -> tokio::sync::watch::Receiver<SyncActivity> {
             self.activity.subscribe()
+        }
+
+        fn queue_status(&self) -> tokio::sync::watch::Receiver<Option<QueueStatus>> {
+            self.queue.subscribe()
         }
 
         fn invite(&self) -> PairFuture {
@@ -2647,6 +2653,53 @@ mod tests {
         assert_eq!(backend.sync.borrow().settings, SyncSettings::default());
     }
 
+    const QUEUE_FIELD: &str = "https://queue.example.com (optional)";
+
+    #[test]
+    fn a_queue_url_is_saved_with_the_relay() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
+        assert!(!has_text(&runner, QUEUE_FIELD), "no queue while off");
+        turn_sync_on(&mut runner);
+
+        type_into(&mut runner, QUEUE_FIELD, 0, 0, "queue.example.com");
+        click(&mut runner, "Save");
+
+        let saved = backend.sync.borrow().settings.clone();
+        assert_eq!(
+            saved.queue.map(String::from).as_deref(),
+            Some("https://queue.example.com/")
+        );
+        assert!(has_text(&runner, "Saved sync settings"));
+    }
+
+    #[test]
+    fn a_saved_queue_url_shows_in_its_field() {
+        let backend = with_token(KeyringToken::Saved);
+        {
+            let mut sync = backend.sync.borrow_mut();
+            sync.settings.enabled = true;
+            sync.settings.queue = Some("https://queue.example.com/".parse().unwrap());
+        }
+        let (runner, _) = launch_sync(backend);
+
+        assert!(has_text(&runner, "https://queue.example.com/"));
+    }
+
+    #[test]
+    fn a_queue_that_is_not_http_is_not_saved() {
+        let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
+        turn_sync_on(&mut runner);
+
+        type_into(&mut runner, QUEUE_FIELD, 0, 0, "ftp://queue.example.com");
+        click(&mut runner, "Save");
+
+        assert!(has_text(
+            &runner,
+            "queue URL must start with http:// or https://"
+        ));
+        assert_eq!(backend.sync.borrow().settings, SyncSettings::default());
+    }
+
     #[test]
     fn test_connection_shows_how_it_went() {
         let (mut runner, backend) = launch_sync(with_token(KeyringToken::Saved));
@@ -2923,6 +2976,48 @@ mod tests {
         runner.poll_n(Duration::from_millis(1), 3);
 
         assert!(has_text(&runner, "Synced just now"), "{:?}", texts(&runner));
+    }
+
+    #[test]
+    fn without_a_queue_the_devices_show_no_queue_row() {
+        let (runner, _) = launch_sync(with_devices(vec![]));
+
+        assert!(!has_text(&runner, "Change queue"));
+    }
+
+    #[test]
+    fn the_devices_show_how_the_queue_is_doing() {
+        let backend = with_devices(vec![]);
+        backend.queue.send_replace(Some(QueueStatus {
+            last_sync: Some(chrono::Utc::now() - chrono::Duration::minutes(5)),
+            error: None,
+        }));
+        let (mut runner, backend) = launch_sync(backend);
+
+        assert!(has_text(&runner, "Change queue"), "{:?}", texts(&runner));
+        assert!(has_text(&runner, "Synced 5 min ago"));
+
+        backend.queue.send_replace(Some(QueueStatus {
+            last_sync: None,
+            error: Some("offline or out of reach".into()),
+        }));
+        runner.poll_n(Duration::from_millis(1), 3);
+
+        assert!(
+            has_text(&runner, "Could not sync: offline or out of reach"),
+            "{:?}",
+            texts(&runner)
+        );
+    }
+
+    #[test]
+    fn a_queue_not_reached_yet_says_so() {
+        let backend = with_devices(vec![]);
+        backend.queue.send_replace(Some(QueueStatus::default()));
+        let (runner, _) = launch_sync(backend);
+
+        assert!(has_text(&runner, "Change queue"));
+        assert!(has_text(&runner, "Not synced yet"));
     }
 
     /// A set of `count` tabs, each with a page title, like a captured window.

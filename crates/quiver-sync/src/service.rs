@@ -6,6 +6,11 @@
 //! often and right after a local change (a nudge), and dials members it learns
 //! of during a round in the same round. Every set or member record it takes
 //! from a peer bumps a change counter, so the app knows to reload.
+//!
+//! With a change queue set, each round first fetches what waits there and
+//! sends what members lack (see [`crate::queue`]), then dials the members.
+//! The queue goes first so a change is on its way even if the app closes
+//! while it waits for members that are off.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -20,13 +25,14 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use quiver_core::{Peer, Store};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::exchange::{ALPN, ExchangeError, Exchanged, exchange, read_message, write_message};
 use crate::group::{Knock, clean_name, clean_relay, proof, verify};
 use crate::pair::{Invite, PAIR_ALPN, Pairer, join};
+use crate::queue::{QueueClient, QueueDevice, QueueError, QueueSynced, sync_queue};
 use crate::relay::relay_mode;
 use crate::ticket::PairTicket;
 
@@ -46,6 +52,7 @@ pub struct SyncConfig {
     pub key: SecretKey,
     /// The user's relay, also the hint for peers saved without one.
     pub relay: Option<Url>,
+    /// The token for the relay, and for the queue too.
     pub token: Option<String>,
     /// Find peers on the local network with mDNS.
     pub lan: bool,
@@ -53,6 +60,17 @@ pub struct SyncConfig {
     pub every: Duration,
     /// The name other devices show for this one, see [`crate::device_name`].
     pub name: String,
+    /// The change queue, for members that are not on at the same time.
+    pub queue: Option<Url>,
+}
+
+/// How the last round with the change queue went.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueStatus {
+    /// When the last round with the queue finished.
+    pub last_sync: Option<DateTime<Utc>>,
+    /// Why the last round failed, if it did. Cleared by the next good round.
+    pub error: Option<String>,
 }
 
 /// How the last sync with one peer went.
@@ -128,11 +146,36 @@ pub(crate) struct Shared {
     /// How many syncs with peers run right now, either side.
     pub(crate) syncing: watch::Sender<usize>,
     pub(crate) invites: Mutex<Vec<Invite>>,
+    pub(crate) queue: Option<Queue>,
+    /// `None` while no queue is set.
+    pub(crate) queue_status: watch::Sender<Option<QueueStatus>>,
+}
+
+/// The change queue and this device's key for it.
+#[derive(Debug)]
+pub(crate) struct Queue {
+    /// Why the client could not be made, if it could not.
+    client: Result<QueueClient, String>,
+    device: QueueDevice,
+    /// One round at a time, timer or caller.
+    round: AsyncMutex<()>,
 }
 
 impl SyncService {
     /// Binds the endpoint and starts accepting and dialing peers.
     pub async fn start(store: Store, config: SyncConfig) -> Result<Self, SyncError> {
+        let queue = config.queue.as_ref().map(|url| Queue {
+            client: QueueClient::new(url, config.token.as_deref().unwrap_or_default())
+                .map_err(|e| e.summary()),
+            device: QueueDevice {
+                key: config.key.clone(),
+            },
+            round: AsyncMutex::new(()),
+        });
+        let queue_status = watch::Sender::new(queue.as_ref().map(|queue| QueueStatus {
+            last_sync: None,
+            error: queue.client.as_ref().err().cloned(),
+        }));
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(config.key)
             .relay_mode(relay_mode(config.relay.as_ref(), config.token));
@@ -154,6 +197,8 @@ impl SyncService {
             statuses: watch::Sender::new(HashMap::new()),
             syncing: watch::Sender::new(0),
             invites: Mutex::new(Vec::new()),
+            queue,
+            queue_status,
         });
         let router = Router::builder(endpoint.clone())
             .accept(ALPN, Acceptor(shared.clone()))
@@ -187,6 +232,16 @@ impl SyncService {
     /// Syncs with every peer now and reports how each went.
     pub async fn sync_now(&self) -> Vec<PeerSync> {
         sync_all(self.router.endpoint(), &self.shared).await
+    }
+
+    /// Fetches from and sends to the change queue now. `None` with no queue set.
+    pub async fn sync_queue_now(&self) -> Option<Result<QueueSynced, QueueError>> {
+        self.shared.sync_queue().await
+    }
+
+    /// How the last round with the change queue went; `None` with no queue set.
+    pub fn queue_status(&self) -> watch::Receiver<Option<QueueStatus>> {
+        self.shared.queue_status.subscribe()
     }
 
     /// Asks for a sync soon, after a local change.
@@ -250,6 +305,7 @@ impl SyncService {
 /// Syncs at start, then every `every` and after each nudge.
 async fn run_timer(endpoint: Endpoint, shared: Arc<Shared>, nudge: Arc<Notify>, every: Duration) {
     loop {
+        shared.sync_queue().await;
         sync_all(&endpoint, &shared).await;
         tokio::select! {
             _ = tokio::time::sleep(every) => {}
@@ -394,6 +450,39 @@ pub(crate) fn refusal(conn: &Connection) -> Option<SyncError> {
 }
 
 impl Shared {
+    /// One round with the change queue, if one is set: notes how it went and
+    /// counts what it changed.
+    async fn sync_queue(&self) -> Option<Result<QueueSynced, QueueError>> {
+        let queue = self.queue.as_ref()?;
+        let client = match &queue.client {
+            Ok(client) => client,
+            // Bad settings: the status already says why.
+            Err(why) => return Some(Err(QueueError::Setup(why.clone()))),
+        };
+        let result = {
+            let _round = queue.round.lock().await;
+            let _running = self.running();
+            sync_queue(&self.store, &queue.device, client).await
+        };
+        if let Ok(done) = &result
+            && done.changed() > 0
+        {
+            self.changes
+                .send_modify(|count| *count += done.changed() as u64);
+        }
+        self.queue_status.send_modify(|status| {
+            let status = status.get_or_insert_default();
+            match &result {
+                Ok(_) => {
+                    status.last_sync = Some(Utc::now());
+                    status.error = None;
+                }
+                Err(e) => status.error = Some(e.summary()),
+            }
+        });
+        Some(result)
+    }
+
     /// Notes how a sync with `id` went.
     pub(crate) fn synced(&self, id: &str, result: Result<(), &SyncError>) {
         self.statuses.send_modify(|all| {
