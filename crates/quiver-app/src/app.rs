@@ -5,11 +5,12 @@
 use std::rc::Rc;
 
 use freya::prelude::*;
-use quiver_core::TabSet;
+use quiver_core::{Keep, TabSet};
 use quiver_launch::{CAPTURE_BROWSERS, Window};
 use uuid::Uuid;
 
 use crate::backend::{Backend, CaptureError};
+use crate::conflicts::ConflictsPane;
 use crate::desktop;
 use crate::editor::Editor;
 use crate::icons::{self, Icon};
@@ -27,6 +28,8 @@ struct SetSummary {
     name: String,
     color: Option<String>,
     tabs: usize,
+    /// Changed here and on another device; waits to be resolved.
+    conflicted: bool,
 }
 
 /// What the right-hand side shows.
@@ -41,6 +44,8 @@ enum Pane {
     NoBrowser(Option<String>),
     Set(Uuid),
     Settings(Section),
+    /// The sets with conflicts and how to settle them.
+    Conflicts,
 }
 
 /// Result of the last action, shown above the main pane until dismissed.
@@ -70,6 +75,8 @@ impl App for QuiverApp {
         // The Sync screen reaches the backend through context.
         use_provide_context(|| self.backend.clone());
         let mut sets = use_state(|| self.sets.clone());
+        // A store that cannot list them says so on the next reload.
+        let mut conflicts = use_state(|| self.backend.conflicts().unwrap_or_default());
         let mut pane = use_state(|| Pane::Empty);
         // Looked up again whenever Settings → Browsers opens.
         let mut installed = use_state(|| self.backend.browsers());
@@ -85,8 +92,14 @@ impl App for QuiverApp {
                 let mut changes = backend.sync_changes();
                 async move {
                     while changes.changed().await.is_ok() {
-                        match backend.list() {
-                            Ok(fresh) => sets.set(fresh),
+                        let fresh = backend.list().and_then(|fresh| {
+                            backend.conflicts().map(|conflicted| (fresh, conflicted))
+                        });
+                        match fresh {
+                            Ok((fresh, conflicted)) => {
+                                sets.set(fresh);
+                                conflicts.set(conflicted);
+                            }
                             Err(e) => status.set(Some(Status::Error(format!(
                                 "Could not reload the synced sets: {e}"
                             )))),
@@ -98,6 +111,7 @@ impl App for QuiverApp {
 
         // What the sidebar shows, without cloning every set's tabs.
         let summaries = use_memo(move || {
+            let conflicts = conflicts.read();
             sets.read()
                 .iter()
                 .map(|set| SetSummary {
@@ -105,6 +119,7 @@ impl App for QuiverApp {
                     name: set.name.clone(),
                     color: set.color.clone(),
                     tabs: set.tabs.len(),
+                    conflicted: conflicts.iter().any(|entry| entry.set.id == set.id),
                 })
                 .collect::<Vec<_>>()
         });
@@ -211,7 +226,10 @@ impl App for QuiverApp {
                     if search.is_focused() {
                         filter.set(String::new());
                     }
-                    if matches!(*pane.peek(), Pane::Picking(_) | Pane::Settings(_)) {
+                    if matches!(
+                        *pane.peek(),
+                        Pane::Picking(_) | Pane::Settings(_) | Pane::Conflicts
+                    ) {
                         pane.set(Pane::Empty);
                     }
                     return;
@@ -279,6 +297,44 @@ impl App for QuiverApp {
                 )))),
             })
         };
+        // Settles a set, then reads the sets back: the choice can rename,
+        // bring back or add one.
+        let on_resolve = {
+            let backend = self.backend.clone();
+            EventHandler::new(move |(id, keep): (Uuid, Keep)| {
+                let settled = backend.resolve(id, keep).and_then(|copy| {
+                    let fresh = backend.list()?;
+                    let conflicted = backend.conflicts()?;
+                    Ok((copy, fresh, conflicted))
+                });
+                match settled {
+                    Ok((copy, fresh, conflicted)) => {
+                        let name = fresh
+                            .iter()
+                            .find(|set| set.id == id)
+                            .map(|set| set.name.clone())
+                            .unwrap_or_default();
+                        let message = match copy {
+                            Some(copy) => {
+                                format!("Resolved {name} and saved their version as {}", copy.name)
+                            }
+                            None => format!("Resolved {name}"),
+                        };
+                        if conflicted.is_empty() {
+                            pane.set(Pane::Empty);
+                        }
+                        sets.set(fresh);
+                        conflicts.set(conflicted);
+                        status.set(Some(Status::Info(message)));
+                    }
+                    Err(e) => status.set(Some(Status::Error(format!("Could not resolve: {e}")))),
+                }
+            })
+        };
+        let on_review = move |_: Event<PressEventData>| {
+            status.set(None);
+            pane.set(Pane::Conflicts);
+        };
         let on_open = {
             let backend = self.backend.clone();
             EventHandler::new(move |set: TabSet| {
@@ -342,6 +398,18 @@ impl App for QuiverApp {
                 .into_element()
         };
         let capturing = matches!(shown, Pane::Capturing);
+        let to_resolve = conflicts.read().len();
+        let resolve_link = (to_resolve > 0).then(|| {
+            let text = match to_resolve {
+                1 => "1 set to resolve".to_owned(),
+                n => format!("{n} sets to resolve"),
+            };
+            Button::new()
+                .flat()
+                .expanded()
+                .on_press(on_review)
+                .child(label().color(colors.warning).text(text))
+        });
         let on_dismiss = move |_: Event<PressEventData>| status.set(None);
         let banner = status.read().clone().map(|status| {
             let (text, color) = match status {
@@ -366,6 +434,32 @@ impl App for QuiverApp {
                 )
         });
         let editing = current.and_then(|id| sets.read().iter().find(|s| s.id == id).cloned());
+        // Above the editor of a set with conflicts, until it is resolved.
+        let conflicted =
+            current.is_some_and(|id| conflicts.read().iter().any(|entry| entry.set.id == id));
+        let notice = conflicted.then(|| {
+            rect()
+                .horizontal()
+                .width(Size::fill())
+                .content(Content::Flex)
+                .cross_align(Alignment::Center)
+                .padding((GAP, GAP, GAP, PAGE_PADDING))
+                .spacing(GAP)
+                .background(colors.surface_primary)
+                .child(
+                    label()
+                        .width(Size::flex(1.))
+                        .color(colors.warning)
+                        .text(CHANGED_ELSEWHERE),
+                )
+                .child(
+                    Button::new()
+                        .compact()
+                        .outline()
+                        .on_press(on_review)
+                        .child("Resolve"),
+                )
+        });
         let main = match (shown, editing) {
             (Pane::Picking(windows), _) => {
                 let rows = windows.into_iter().enumerate().map(|(index, window)| {
@@ -428,6 +522,9 @@ impl App for QuiverApp {
                 EventHandler::new(move |()| pane.set(Pane::Empty)),
             )
             .into_element(),
+            (Pane::Conflicts, _) => {
+                ConflictsPane::new(conflicts.read().clone(), on_resolve).into_element()
+            }
             (Pane::Set(_), Some(set)) => Editor::new(set.clone(), on_save, on_open, on_delete)
                 .installed(installed.read().clone())
                 .key(set.id)
@@ -583,6 +680,7 @@ impl App for QuiverApp {
                             .on_submit(on_search_submit),
                     )
                     .child(set_list)
+                    .maybe_child(resolve_link)
                     .child(SyncIndicator::new(EventHandler::new({
                         let open_settings = open_settings.clone();
                         move |()| open_settings.call(SectionKind::Sync)
@@ -603,6 +701,7 @@ impl App for QuiverApp {
                     .height(Size::fill())
                     .content(Content::Flex)
                     .maybe_child(banner)
+                    .maybe_child(notice)
                     .child(
                         rect()
                             .width(Size::fill())
@@ -619,6 +718,10 @@ const NEW_SET_HINT: &str = "New set (Ctrl+N)";
 /// Height of the New set and Capture window buttons, so the icon-only
 /// one lines up with the one that has text.
 const SIDEBAR_BUTTON_HEIGHT: f32 = 36.;
+
+/// Above a set with conflicts: until resolved it shows this device's version.
+const CHANGED_ELSEWHERE: &str =
+    "Changed on another device too. Until you resolve it, this device's version shows.";
 
 /// What the empty filter shows, with its shortcut.
 const SEARCH_HINT: &str = "Search sets (Ctrl+F)";
@@ -639,6 +742,10 @@ fn set_row(
     // The selected row sits on the accent; grey would not read there.
     let caption = if is_selected { inverse } else { secondary };
     let on_select = move |_: Event<PressEventData>| pane.set(Pane::Set(id));
+    let mut details = tab_count(set.tabs);
+    if set.conflicted {
+        details.push_str(" · conflict");
+    }
     let row = Button::new().expanded().on_press(on_select).child(
         rect()
             .horizontal()
@@ -657,7 +764,7 @@ fn set_row(
                             .text_overflow(TextOverflow::Ellipsis)
                             .text(set.name.clone()),
                     )
-                    .child(label().caption().color(caption).text(tab_count(set.tabs))),
+                    .child(label().caption().color(caption).text(details)),
             ),
     );
     let row = if is_selected {
@@ -712,7 +819,8 @@ mod tests {
 
     use freya_testing::prelude::*;
     use quiver_core::{
-        BrowserKind, DeviceId, LaunchSettings, LaunchTarget, SyncSettings, TabEntry,
+        BrowserKind, Conflict, DeviceId, Keep, LaunchSettings, LaunchTarget, SetConflicts,
+        SyncSettings, TabEntry,
     };
     use quiver_launch::Window;
     use url::Url;
@@ -773,6 +881,14 @@ mod tests {
         /// What `launch_settings` returns; `save_launch_settings` writes it.
         launch: RefCell<LaunchSettings>,
         launch_error: Option<String>,
+        /// What `conflicts` returns; `resolve` takes a set out of it.
+        conflicted: RefCell<Vec<SetConflicts>>,
+        /// Sets settled, in order, with the choice made.
+        resolved: RefCell<Vec<(Uuid, Keep)>>,
+        /// What `list` returns once a set is settled: the store after it.
+        after_resolve: RefCell<Option<Vec<TabSet>>>,
+        /// The copy `Keep::Both` saves.
+        copy: Option<TabSet>,
     }
 
     impl FakeBackend {
@@ -832,6 +948,10 @@ mod tests {
                 browsers: quiver_launch::SUPPORTED_BROWSERS.to_vec(),
                 launch: RefCell::default(),
                 launch_error: None,
+                conflicted: RefCell::default(),
+                resolved: RefCell::default(),
+                after_resolve: RefCell::default(),
+                copy: None,
             }
         }
     }
@@ -882,6 +1002,21 @@ mod tests {
                 .map_or("brave".to_owned(), ToString::to_string);
             self.opened.borrow_mut().push(set);
             Box::pin(std::future::ready(Ok(browser)))
+        }
+
+        fn conflicts(&self) -> Result<Vec<SetConflicts>, String> {
+            Ok(self.conflicted.borrow().clone())
+        }
+
+        fn resolve(&self, id: Uuid, keep: Keep) -> Result<Option<TabSet>, String> {
+            self.resolved.borrow_mut().push((id, keep));
+            self.conflicted
+                .borrow_mut()
+                .retain(|entry| entry.set.id != id);
+            if let Some(after) = self.after_resolve.borrow_mut().take() {
+                *self.stored.borrow_mut() = after;
+            }
+            Ok(self.copy.clone().filter(|_| keep == Keep::Both))
         }
 
         fn sync_state(&self) -> Result<SyncState, String> {
@@ -1975,6 +2110,180 @@ mod tests {
 
         let saved = last_saved(&backend);
         assert_eq!(saved.name, "Job", "the typed name is kept");
+    }
+
+    /// Work, renamed to Job on another device while this one kept Work.
+    fn renamed_apart(sets: &[TabSet]) -> SetConflicts {
+        SetConflicts {
+            set: sets[1].clone(),
+            conflicts: vec![Conflict::Name {
+                mine: "Work".into(),
+                theirs: "Job".into(),
+            }],
+        }
+    }
+
+    fn with_conflicts(conflicts: Vec<SetConflicts>) -> FakeBackend {
+        FakeBackend {
+            conflicted: RefCell::new(conflicts),
+            ..FakeBackend::default()
+        }
+    }
+
+    #[test]
+    fn a_set_with_a_conflict_is_marked_and_asks_to_be_resolved() {
+        let sets = fixtures();
+        let (mut runner, _) = launch_sets(with_conflicts(vec![renamed_apart(&sets)]), sets);
+
+        assert!(
+            has_text(&runner, "1 set to resolve"),
+            "{:?}",
+            texts(&runner)
+        );
+        assert!(has_text(&runner, "2 tabs · conflict"));
+        assert!(has_text(&runner, "1 tab"), "a set with none is not marked");
+
+        click(&mut runner, "Work");
+        assert!(has_text(&runner, CHANGED_ELSEWHERE), "{:?}", texts(&runner));
+        click(&mut runner, "Resolve");
+
+        assert!(has_text(
+            &runner,
+            r#"name: "Work" here, "Job" on another device"#
+        ));
+        for choice in ["Keep mine", "Keep theirs", "Keep both"] {
+            assert!(has_text(&runner, choice), "{choice}: {:?}", texts(&runner));
+        }
+    }
+
+    #[test]
+    fn keep_theirs_shows_their_version_and_clears_the_marks() {
+        let sets = fixtures();
+        let work = sets[1].id;
+        let backend = with_conflicts(vec![renamed_apart(&sets)]);
+        let mut after = sets.clone();
+        after[1].name = "Job".into();
+        *backend.after_resolve.borrow_mut() = Some(after);
+        let (mut runner, backend) = launch_sets(backend, sets);
+        click(&mut runner, "Work");
+        click(&mut runner, "Resolve");
+
+        click(&mut runner, "Keep theirs");
+
+        assert_eq!(*backend.resolved.borrow(), [(work, Keep::Theirs)]);
+        assert!(has_text(&runner, "Resolved Job"), "{:?}", texts(&runner));
+        assert!(!has_text(&runner, "1 set to resolve"));
+        assert!(!has_text(&runner, "2 tabs · conflict"));
+        click(&mut runner, "Job");
+        assert!(!has_text(&runner, CHANGED_ELSEWHERE));
+        assert!(
+            has_text(&runner, "Job"),
+            "the editor shows the settled name: {:?}",
+            texts(&runner)
+        );
+    }
+
+    #[test]
+    fn an_open_set_shows_its_settled_version() {
+        let sets = fixtures();
+        let backend = with_conflicts(vec![renamed_apart(&sets)]);
+        let mut after = sets.clone();
+        after[1].tabs.truncate(1);
+        *backend.after_resolve.borrow_mut() = Some(after);
+        let (mut runner, _) = launch_sets(backend, sets);
+        click(&mut runner, "Work");
+        click(&mut runner, "Resolve");
+        click(&mut runner, "Keep theirs");
+
+        click(&mut runner, "Work");
+
+        assert!(has_text(&runner, "1 tab"), "{:?}", texts(&runner));
+        assert!(!has_text(&runner, "https://b.example/"));
+    }
+
+    #[test]
+    fn keep_both_saves_theirs_as_a_new_set() {
+        let sets = fixtures();
+        let work = sets[1].id;
+        let copy = set("Job", &["https://c.example/"], LaunchTarget::default());
+        let backend = FakeBackend {
+            copy: Some(copy.clone()),
+            ..with_conflicts(vec![renamed_apart(&sets)])
+        };
+        let mut after = sets.clone();
+        after.push(copy);
+        *backend.after_resolve.borrow_mut() = Some(after);
+        let (mut runner, backend) = launch_sets(backend, sets);
+        click(&mut runner, "1 set to resolve");
+
+        click(&mut runner, "Keep both");
+
+        assert_eq!(*backend.resolved.borrow(), [(work, Keep::Both)]);
+        assert!(
+            has_text(&runner, "Resolved Work and saved their version as Job"),
+            "{:?}",
+            texts(&runner)
+        );
+        assert!(has_text(&runner, "Job"));
+        assert!(has_text(&runner, "Work"));
+    }
+
+    #[test]
+    fn a_set_deleted_here_and_edited_elsewhere_can_be_brought_back() {
+        let sets = fixtures();
+        let mut gone = set("Old", &["https://o.example/"], LaunchTarget::default());
+        gone.deleted = true;
+        let backend = with_conflicts(vec![SetConflicts {
+            set: gone.clone(),
+            conflicts: vec![Conflict::Deleted { here: true }],
+        }]);
+        let mut after = sets.clone();
+        after.push(TabSet {
+            deleted: false,
+            ..gone.clone()
+        });
+        *backend.after_resolve.borrow_mut() = Some(after);
+        let (mut runner, backend) = launch_sets(backend, sets);
+        assert!(!has_text(&runner, "Old"), "a deleted set is not listed");
+
+        click(&mut runner, "1 set to resolve");
+        assert!(has_text(&runner, "Old"), "{:?}", texts(&runner));
+        assert!(has_text(&runner, "deleted here, edited on another device"));
+        click(&mut runner, "Keep theirs");
+
+        assert_eq!(*backend.resolved.borrow(), [(gone.id, Keep::Theirs)]);
+        assert!(has_text(&runner, "Old"), "it is back: {:?}", texts(&runner));
+    }
+
+    #[test]
+    fn conflicts_brought_by_a_sync_show_up() {
+        let sets = fixtures();
+        let (mut runner, backend) = launch_sets(FakeBackend::default(), sets.clone());
+        assert!(!has_text(&runner, "1 set to resolve"));
+
+        *backend.conflicted.borrow_mut() = vec![renamed_apart(&sets)];
+        sync_brings(&mut runner, &backend, sets);
+
+        assert!(
+            has_text(&runner, "1 set to resolve"),
+            "{:?}",
+            texts(&runner)
+        );
+        assert!(has_text(&runner, "2 tabs · conflict"));
+    }
+
+    #[test]
+    fn the_last_conflict_resolved_leaves_the_resolve_pane() {
+        let sets = fixtures();
+        let backend = with_conflicts(vec![renamed_apart(&sets)]);
+        *backend.after_resolve.borrow_mut() = Some(sets.clone());
+        let (mut runner, _) = launch_sets(backend, sets);
+        click(&mut runner, "1 set to resolve");
+
+        click(&mut runner, "Keep mine");
+
+        assert!(!has_text(&runner, "Keep mine"), "{:?}", texts(&runner));
+        assert!(has_text(&runner, "Select a set or create one"));
     }
 
     #[test]

@@ -8,7 +8,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use quiver_core::{
-    BrowserKind, LaunchSettings, LaunchTarget, NewTabSet, Store, SyncSettings, TabEntry, TabSet,
+    BrowserKind, Keep, LaunchSettings, LaunchTarget, NewTabSet, SetConflicts, Store, SyncSettings,
+    TabEntry, TabSet,
 };
 use quiver_launch::{Environment, Window};
 use quiver_sync::{KeyringTokens, PairTicket, PeerStatus, SyncActivity, SyncHost, TokenError};
@@ -95,6 +96,12 @@ pub trait Backend {
     fn capture(&self) -> CaptureFuture;
     /// Deletes the set. The store keeps a tombstone so sync can see it.
     fn delete(&self, id: Uuid) -> Result<(), String>;
+    /// Sets changed on this device and another without either seeing the
+    /// other, deleted ones included, with what each side has.
+    fn conflicts(&self) -> Result<Vec<SetConflicts>, String>;
+    /// Settles a set's conflicts on every device. With [`Keep::Both`] their
+    /// version is also saved as a new set, returned here.
+    fn resolve(&self, id: Uuid, keep: Keep) -> Result<Option<TabSet>, String>;
     /// This machine's sync settings and whether a relay token is saved.
     fn sync_state(&self) -> Result<SyncState, String>;
     /// Saves the settings. A `token` goes to the system keyring first; if it
@@ -261,6 +268,20 @@ impl Backend for StoreBackend {
             .block_on(self.store.delete(id))
             .map_err(|e| e.to_string());
         self.changed(deleted)
+    }
+
+    fn conflicts(&self) -> Result<Vec<SetConflicts>, String> {
+        self.runtime
+            .block_on(self.store.conflicts())
+            .map_err(|e| e.to_string())
+    }
+
+    fn resolve(&self, id: Uuid, keep: Keep) -> Result<Option<TabSet>, String> {
+        let resolved = self
+            .runtime
+            .block_on(self.store.resolve(id, keep))
+            .map_err(|e| e.to_string());
+        self.changed(resolved)
     }
 
     fn sync_state(&self) -> Result<SyncState, String> {

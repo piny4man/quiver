@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use iroh::endpoint::{Connection, ConnectionError, VarInt, presets};
+use iroh::endpoint::{
+    ConnectError, ConnectingError, Connection, ConnectionError, TransportErrorCode, VarInt, presets,
+};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
@@ -69,6 +71,8 @@ pub enum SyncError {
     Connect(String),
     #[error("the device does not know this one; pair again")]
     Refused,
+    #[error("the device runs another version of Quiver; update Quiver on both")]
+    OtherVersion,
     #[error("the device did not answer in time")]
     Timeout,
     #[error("this ticket has expired or was used already; make a new one")]
@@ -285,10 +289,13 @@ async fn dial(endpoint: &Endpoint, shared: &Shared, peer: &Peer) -> Result<Excha
     {
         addr = addr.with_relay_url(relay);
     }
-    let conn = endpoint
-        .connect(addr, ALPN)
-        .await
-        .map_err(|e| SyncError::Connect(e.to_string()))?;
+    let conn = endpoint.connect(addr, ALPN).await.map_err(|e| {
+        if other_version(&e) {
+            SyncError::OtherVersion
+        } else {
+            SyncError::Connect(e.to_string())
+        }
+    })?;
     let result = async {
         let (send, recv) = conn.open_bi().await.map_err(std::io::Error::from)?;
         exchange(&shared.store, recv, send).await
@@ -309,6 +316,27 @@ async fn dial(endpoint: &Endpoint, shared: &Shared, peer: &Peer) -> Result<Excha
             Err(refusal(&conn).unwrap_or(e.into()))
         }
     }
+}
+
+/// The TLS alert a device sends when it speaks none of the offered protocols.
+const NO_APPLICATION_PROTOCOL: u8 = 120;
+
+/// Whether the device refused the connection because it speaks another
+/// version of the sync protocol.
+fn other_version(error: &ConnectError) -> bool {
+    let closed = match error {
+        ConnectError::Connection { source, .. }
+        | ConnectError::Connecting {
+            source: ConnectingError::ConnectionError { source, .. },
+            ..
+        } => source,
+        _ => return false,
+    };
+    matches!(
+        closed,
+        ConnectionError::ConnectionClosed(close)
+            if close.error_code == TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL)
+    )
 }
 
 /// Whether the peer closed the connection because the exchange was done.

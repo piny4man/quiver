@@ -122,7 +122,10 @@ async fn delete_leaves_a_tombstone() {
     assert!(store.list().await.unwrap().is_empty());
     let tomb = store.get(set.id).await.unwrap().unwrap();
     assert!(tomb.deleted);
-    assert!(tomb.tabs.is_empty());
+    assert_eq!(
+        tomb.tabs, set.tabs,
+        "a tombstone keeps its tabs, so it can be restored"
+    );
     assert!(tomb.updated_at > set.updated_at);
     assert_eq!(tomb.updated_by, store.device_id());
 }

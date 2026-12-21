@@ -1,7 +1,7 @@
 //! The sync exchange between two stores, over an in-memory pipe.
 
-use quiver_core::{NewTabSet, Store, TabEntry, TabSet};
-use quiver_sync::{ExchangeError, Exchanged, exchange};
+use quiver_core::{Conflict, Keep, NewTabSet, Replica, Store, TabEntry, TabSet};
+use quiver_sync::{ALPN, ExchangeError, Exchanged, exchange};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -36,15 +36,29 @@ async fn sync(a: &Store, b: &Store) -> (Exchanged, Exchanged) {
     (a_result.unwrap(), b_result.unwrap())
 }
 
-/// Every set, tombstones included, in id order.
-async fn everything(store: &Store) -> Vec<TabSet> {
-    let mut stamps = store.stamps().await.unwrap();
-    stamps.sort_by_key(|s| s.id);
+/// The merge state of every set, tombstones included, in id order.
+async fn everything(store: &Store) -> Vec<Replica> {
+    let mut clocks = store.clocks().await.unwrap();
+    clocks.sort_by_key(|(id, _)| *id);
+    let mut replicas = Vec::new();
+    for (id, _) in clocks {
+        replicas.push(store.replica(id).await.unwrap().unwrap());
+    }
+    replicas
+}
+
+/// Every set as shown, tombstones included, in id order.
+async fn shown(store: &Store) -> Vec<TabSet> {
     let mut sets = Vec::new();
-    for stamp in stamps {
-        sets.push(store.get(stamp.id).await.unwrap().unwrap());
+    for replica in everything(store).await {
+        sets.push(store.get(replica.id).await.unwrap().unwrap());
     }
     sets
+}
+
+#[test]
+fn the_protocol_says_it_merges_by_version_counters() {
+    assert_eq!(ALPN, b"quiver/sync/2");
 }
 
 #[tokio::test]
@@ -71,12 +85,12 @@ async fn each_side_gets_the_sets_it_lacks() {
             rejected: 0
         }
     );
-    assert_eq!(everything(&a).await, everything(&b).await);
+    assert_eq!(shown(&a).await, shown(&b).await);
     assert_eq!(a.list().await.unwrap().len(), 2);
 }
 
 #[tokio::test]
-async fn the_later_edit_wins_on_both_sides() {
+async fn an_edit_made_after_seeing_the_other_wins_whatever_the_times() {
     let (a, b) = (store().await, store().await);
     let set = create(&a, "Work").await;
     sync(&a, &b).await;
@@ -84,15 +98,54 @@ async fn the_later_edit_wins_on_both_sides() {
     let mut on_a = set.clone();
     on_a.name = "Edited on A".into();
     a.update(&on_a).await.unwrap();
+    sync(&a, &b).await;
     let mut on_b = b.get(set.id).await.unwrap().unwrap();
     on_b.name = "Edited on B".into();
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     b.update(&on_b).await.unwrap();
 
     sync(&a, &b).await;
 
     assert_eq!(a.get(set.id).await.unwrap().unwrap().name, "Edited on B");
-    assert_eq!(everything(&a).await, everything(&b).await);
+    assert!(a.conflicts().await.unwrap().is_empty());
+    assert_eq!(shown(&a).await, shown(&b).await);
+}
+
+#[tokio::test]
+async fn edits_apart_are_merged_and_clashes_wait_until_resolved() {
+    let (a, b) = (store().await, store().await);
+    let set = create(&a, "Work").await;
+    sync(&a, &b).await;
+
+    let mut on_a = set.clone();
+    on_a.name = "Edited on A".into();
+    on_a.tabs
+        .push(TabEntry::new(Url::parse("https://a.example/").unwrap()));
+    a.update(&on_a).await.unwrap();
+    let mut on_b = b.get(set.id).await.unwrap().unwrap();
+    on_b.name = "Edited on B".into();
+    on_b.color = Some("plum".into());
+    b.update(&on_b).await.unwrap();
+
+    sync(&a, &b).await;
+
+    let here = a.get(set.id).await.unwrap().unwrap();
+    assert_eq!(here.name, "Edited on A");
+    assert_eq!(here.color.as_deref(), Some("plum"));
+    assert_eq!(here.tabs.len(), 2);
+    assert_eq!(
+        a.conflicts().await.unwrap()[0].conflicts,
+        vec![Conflict::Name {
+            mine: "Edited on A".into(),
+            theirs: "Edited on B".into(),
+        }]
+    );
+
+    b.resolve(set.id, Keep::Mine).await.unwrap();
+    sync(&a, &b).await;
+
+    assert_eq!(a.get(set.id).await.unwrap().unwrap().name, "Edited on B");
+    assert!(a.conflicts().await.unwrap().is_empty());
+    assert_eq!(shown(&a).await, shown(&b).await);
 }
 
 #[tokio::test]
@@ -158,6 +211,39 @@ async fn garbage_is_an_error_not_a_panic() {
     );
 }
 
+#[tokio::test]
+async fn one_bad_set_is_rejected_and_the_rest_still_merge() {
+    let (a, b) = (store().await, store().await);
+    let good = create(&b, "Good").await;
+    let replica = b.replica(good.id).await.unwrap().unwrap();
+    let sets = serde_json::to_vec(&serde_json::json!([{ "id": "not a set" }, replica])).unwrap();
+
+    let (left, mut right) = duplex(64 * 1024);
+    let (left_recv, left_send) = split(left);
+    let peer = async {
+        for frame in [&b"[]"[..], &sets] {
+            right
+                .write_all(&(frame.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            right.write_all(frame).await.unwrap();
+        }
+        right.shutdown().await.unwrap();
+        right
+    };
+    let (result, _right) = tokio::join!(exchange(&a, left_recv, left_send), peer);
+
+    assert_eq!(
+        result.unwrap(),
+        Exchanged {
+            sent: 0,
+            applied: 1,
+            rejected: 1,
+        }
+    );
+    assert_eq!(a.get(good.id).await.unwrap().unwrap().name, "Good");
+}
+
 /// A tiny deterministic generator, so a failure always replays the same way.
 struct Rng(u64);
 
@@ -207,9 +293,17 @@ async fn random_edits_and_syncs_always_converge() {
             }
         }
 
+        // Every store holds the same merge state; sets without a conflict
+        // also show the same everywhere.
         let first = everything(&stores[0]).await;
         for other in &stores[1..] {
             assert_eq!(everything(other).await, first, "seed {seed}");
+        }
+        for replica in first.iter().filter(|r| !r.has_conflicts()) {
+            let set = stores[0].get(replica.id).await.unwrap();
+            for other in &stores[1..] {
+                assert_eq!(other.get(replica.id).await.unwrap(), set, "seed {seed}");
+            }
         }
     }
 }

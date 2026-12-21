@@ -6,9 +6,9 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use quiver_app::desktop;
-use quiver_core::{BrowserKind, LaunchTarget, NewTabSet, Peer, Store, TabEntry, TabSet};
+use quiver_core::{BrowserKind, Keep, LaunchTarget, NewTabSet, Peer, Store, TabEntry, TabSet};
 use quiver_launch::Environment;
 use quiver_sync::{
     EndpointId, EndpointKey, INVITE_TTL, KeyringTokens, PairTicket, SyncConfig, SyncService,
@@ -70,6 +70,12 @@ enum Commands {
         /// A ticket from the other device (QUIVER-...).
         ticket: Option<String>,
     },
+    /// List sets that two devices changed differently while apart. Until
+    /// one is settled, this device shows its own version.
+    Conflicts {
+        #[command(subcommand)]
+        command: Option<ConflictCommands>,
+    },
     /// Devices to sync with, by hand.
     #[command(hide = true, subcommand)]
     Peer(PeerCommands),
@@ -88,6 +94,43 @@ enum Commands {
         #[arg(long)]
         purge: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ConflictCommands {
+    /// Settle every conflict of a set, on every device it syncs with.
+    Resolve {
+        /// The set's id from `quiver conflicts`, or the start of it.
+        id: String,
+        #[command(flatten)]
+        keep: KeepChoice,
+    },
+}
+
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct KeepChoice {
+    /// Keep this device's version.
+    #[arg(long)]
+    mine: bool,
+    /// Keep the other device's version. Brings back a set deleted here.
+    #[arg(long)]
+    theirs: bool,
+    /// Keep this device's version and save the other as a new set.
+    #[arg(long)]
+    both: bool,
+}
+
+impl From<KeepChoice> for Keep {
+    fn from(choice: KeepChoice) -> Self {
+        if choice.mine {
+            Self::Mine
+        } else if choice.theirs {
+            Self::Theirs
+        } else {
+            Self::Both
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -180,6 +223,10 @@ fn run(command: Commands) -> Result<()> {
                 };
                 capture(&store, &name, target, window).await
             }
+            Commands::Conflicts { command: None } => conflicts(&store).await,
+            Commands::Conflicts {
+                command: Some(ConflictCommands::Resolve { id, keep }),
+            } => resolve(&store, &id, keep.into()).await,
             Commands::Pair { ticket } => pair(&store, ticket.as_deref()).await,
             Commands::Peer(command) => peer(&store, command).await,
             Commands::Desktop(_) | Commands::Uninstall { .. } | Commands::Update => {
@@ -359,6 +406,53 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
+}
+
+async fn conflicts(store: &Store) -> Result<()> {
+    let all = store.conflicts().await.map_err(|e| e.to_string())?;
+    if all.is_empty() {
+        println!("No conflicts.");
+        return Ok(());
+    }
+    for entry in &all {
+        println!("{}  {}", short_id(entry.set.id), entry.set.name);
+        for conflict in &entry.conflicts {
+            println!("    {conflict}");
+        }
+    }
+    println!("\nSettle one with: quiver conflicts resolve <id> --mine|--theirs|--both");
+    Ok(())
+}
+
+/// The first 8 characters of a set id: enough to tell sets apart.
+fn short_id(id: uuid::Uuid) -> String {
+    id.to_string()[..8].to_owned()
+}
+
+async fn resolve(store: &Store, id: &str, keep: Keep) -> Result<()> {
+    let wanted = id.to_lowercase();
+    let all = store.conflicts().await.map_err(|e| e.to_string())?;
+    let matches: Vec<_> = all
+        .iter()
+        .filter(|entry| entry.set.id.to_string().starts_with(&wanted))
+        .collect();
+    let entry = match matches.as_slice() {
+        [entry] if !wanted.is_empty() => entry,
+        [] | [_] => return Err(format!("no set with conflicts matches {id:?}")),
+        _ => {
+            return Err(format!(
+                "{id:?} matches more than one set; give more of the id"
+            ));
+        }
+    };
+    let copy = store
+        .resolve(entry.set.id, keep)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(copy) = copy {
+        println!("Saved their version as {:?}.", copy.name);
+    }
+    Ok(())
 }
 
 async fn list(store: &Store, names_only: bool) -> Result<()> {
