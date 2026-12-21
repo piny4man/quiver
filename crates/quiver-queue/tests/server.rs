@@ -98,6 +98,21 @@ async fn ping_answers_with_the_token() {
 }
 
 #[tokio::test]
+async fn the_health_check_answers_without_a_token() {
+    let app = queue().await.router();
+    let health = Request::builder()
+        .uri("/healthz")
+        .body(Body::empty())
+        .unwrap();
+
+    let response = app.oneshot(health).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"ok");
+}
+
+#[tokio::test]
 async fn every_route_refuses_a_missing_or_wrong_token() {
     let app = queue().await.router();
     let routes = [

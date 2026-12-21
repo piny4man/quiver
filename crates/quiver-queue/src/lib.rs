@@ -91,8 +91,10 @@ impl Queue {
         })
     }
 
-    /// The HTTP routes, behind the token.
+    /// The HTTP routes. All are behind the token, except `/healthz`, which
+    /// health checks call without one. It says only that the server is up.
     pub fn router(&self) -> Router {
+        let open = Router::new().route("/healthz", get(async || "ok"));
         Router::new()
             .route("/v1/ping", get(ping))
             .route("/v1/entries", post(upload))
@@ -102,6 +104,7 @@ impl Queue {
             .layer(DefaultBodyLimit::max(MAX_ENTRY * 4 / 3 + 64 * 1024))
             .route_layer(middleware::from_fn_with_state(self.clone(), authorize))
             .with_state(self.clone())
+            .merge(open)
     }
 
     /// How many entries the queue holds.

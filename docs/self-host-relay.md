@@ -174,7 +174,7 @@ export QUIVER_TOKEN="$(openssl rand -base64 32)"
 docker compose up -d --build
 ```
 
-Point your proxy at `iroh-relay:3340` and at `quiver-queue:3341`, each on its own name, such as `https://relay.example.com` and `https://queue.example.com`. The queue speaks plain HTTP and JSON, so it needs no WebSocket setup. In Coolify, set the domains to `https://relay.example.com:3340` and `https://queue.example.com:3341`, and add `QUIVER_TOKEN` as a secret.
+Point your proxy at `iroh-relay:3340` and at `quiver-queue:3341`, each on its own name, such as `https://relay.example.com` and `https://queue.example.com`. The queue speaks plain HTTP and JSON, so it needs no WebSocket setup.
 
 ### Next to a relay you already run
 
@@ -196,6 +196,19 @@ volumes:
   queue-data:
 ```
 
+### Coolify
+
+If the relay already runs in Coolify as its own application, built from [`deploy/relay/Dockerfile`](../deploy/relay/Dockerfile), add the queue as a second application next to it. You don't need to touch or redeploy the relay.
+
+1. In the relay's project, add a **Docker Image** application with the image `ghcr.io/piny4man/quiver-queue:1`.
+2. Set its port to `3341` and its domain to `https://queue.example.com`, or to `http://queue.example.com` when a Cloudflare Tunnel provides TLS.
+3. Add a persistent storage volume mounted at `/data`.
+4. Set `QUIVER_QUEUE_TOKEN` to the relay's token. To keep one copy, make the token an environment-level shared variable and reference it as `{{environment.IROH_RELAY_ACCESS_TOKEN}}` in both applications.
+5. Turn on the health check with path `/healthz` on port `3341`. It answers `200 ok` without the token.
+6. Deploy.
+
+With a Cloudflare Tunnel, route `queue.example.com` to Coolify's proxy too, unless the tunnel already sends a wildcard such as `*.example.com` there.
+
 ### Without Docker
 
 Each release also has a `quiver-queue` archive for Linux, `quiver-queue-x86_64-unknown-linux-gnu.tar.xz` or `quiver-queue-aarch64-unknown-linux-gnu.tar.xz`. Unpack it, put `quiver-queue` somewhere such as `/usr/local/bin`, and run it as a systemd service behind a proxy that adds TLS. Set the variables below in the unit's environment file, with `QUIVER_QUEUE_DB` pointing at a file the service can write.
@@ -210,6 +223,8 @@ To build it yourself, run `docker build -f deploy/queue/Dockerfile .` from the r
 | `QUIVER_QUEUE_BIND` | The address to listen on. | `0.0.0.0:3341` |
 | `QUIVER_QUEUE_DB` | The SQLite database file. | `quiver-queue.db` |
 | `QUIVER_QUEUE_MAX_AGE_DAYS` | Days before an uncollected entry expires. | `90` |
+
+To check the queue, `curl https://queue.example.com/healthz` answers `ok` without the token. `/v1/ping` with the header `Authorization: Bearer <token>` answers `204`, and with a wrong token `401`. The image's own health check calls `/healthz`.
 
 ### Point Quiver at the queue
 
