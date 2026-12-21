@@ -131,18 +131,20 @@ These settings belong to each device and are never synced.
 
 ## Pair your devices
 
-You pair two devices once, with a ticket. A ticket holds this device's id, its relay and a secret. It works once and expires after 10 minutes. After pairing, each device has added the other, and they sync both ways.
+You pair each device once, with a ticket. A ticket holds this device's id, its relay and a secret. It works once and expires after 10 minutes.
+
+Paired devices form a sync group, and every member syncs with every other member. To add a third device, pair it with any one member: it gets the member list and the group key from that member, and the others learn of it on their next sync. Only the new device and the member you pair it with need to be on.
 
 1. Turn sync on in each device's **Settings → Sync** section, as above, and press **Save**. The **Devices** section appears below.
 2. On the first device, press **Add a device**, then **Copy**. Keep Quiver open on this device until pairing is done.
 3. Send the ticket to the other device, for example in a message to yourself. Anyone who has the ticket can pair with this device in the next 10 minutes, so don't post it in public.
-4. On the second device, paste the ticket into **Paste a ticket from the other device** and press **Pair**. You see "Paired with …", and each device lists the other one.
+4. On the second device, paste the ticket into **Paste a ticket from the other device** and press **Pair**. You see "Paired with …". The new device lists every member, and the member lists the new device.
 
-While the app runs, it syncs every 30 seconds and right after each change you make. Sets from the other device show up in the sidebar. Under **Devices**, each device shows when it last synced, or why the last sync failed. Use **Rename** to name a device and **Remove** to stop syncing with it.
+While the app runs, it syncs every 30 seconds and right after each change you make. Sets from the other device show up in the sidebar. Under **Devices**, each device shows when it last synced, or why the last sync failed. Use **Rename** to name a device on this device only. **Remove** removes a device from the group on every member, and changes the group key so the removed device can't sync or get new changes. To bring it back, pair it again.
 
 You can also pair from the command line, with the app closed. `quiver pair` prints a ticket and waits for the other device. `quiver pair <ticket>` joins the device that printed it. The app and the CLI use the same device id, so don't run both at once.
 
-The older `peer` commands are hidden from `quiver --help` but still work. `quiver peer list` shows the paired devices, `quiver peer remove <id>` stops syncing with one, and `quiver peer sync` syncs once without the app and prints what it sent to and got from each device.
+The older `peer` commands are hidden from `quiver --help` but still work. `quiver peer list` shows the paired devices, `quiver peer remove <id>` removes one from the group, and `quiver peer sync` syncs once without the app and prints what it sent to and got from each device.
 
 Each set syncs as a whole. When two devices change the same set, the newer change wins, and the older one is lost. Deleted sets stay deleted on every device.
 

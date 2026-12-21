@@ -1,9 +1,11 @@
 //! The sync service: an iroh endpoint that runs while sync is on.
 //!
-//! It accepts the sync protocol only from devices in the peers table, and
-//! dials each of them every so often and right after a local change (a nudge).
-//! Every set it takes from a peer bumps a change counter, so the app knows to
-//! reload.
+//! It accepts the sync protocol only from members of its sync group: devices
+//! in the peers table, and devices it has not heard of yet that prove they
+//! hold the group key (see [`crate::group`]). It dials every member every so
+//! often and right after a local change (a nudge), and dials members it learns
+//! of during a round in the same round. Every set or member record it takes
+//! from a peer bumps a change counter, so the app knows to reload.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -22,12 +24,13 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use url::Url;
 
-use crate::exchange::{ALPN, ExchangeError, Exchanged, exchange};
+use crate::exchange::{ALPN, ExchangeError, Exchanged, exchange, read_message, write_message};
+use crate::group::{Knock, clean_name, clean_relay, proof, verify};
 use crate::pair::{Invite, PAIR_ALPN, Pairer, join};
 use crate::relay::relay_mode;
 use crate::ticket::PairTicket;
 
-/// The close code for a device that is not in the peers table, or a ticket
+/// The close code for a device that is not in the sync group, or a ticket
 /// that does not match an open invite.
 pub(crate) const REFUSED: u32 = 1;
 /// The close code after a finished exchange.
@@ -114,6 +117,8 @@ pub struct SyncService {
 #[derive(Debug)]
 pub(crate) struct Shared {
     pub(crate) store: Store,
+    /// This device's endpoint id.
+    pub(crate) me: EndpointId,
     /// The user's relay, as set.
     pub(crate) home: Option<Url>,
     pub(crate) relay: Option<RelayUrl>,
@@ -141,6 +146,7 @@ impl SyncService {
 
         let shared = Arc::new(Shared {
             store,
+            me: endpoint.id(),
             relay: config.relay.clone().map(RelayUrl::from),
             home: config.relay,
             name: config.name,
@@ -253,28 +259,43 @@ async fn run_timer(endpoint: Endpoint, shared: Arc<Shared>, nudge: Arc<Notify>, 
 }
 
 async fn sync_all(endpoint: &Endpoint, shared: &Shared) -> Vec<PeerSync> {
-    let peers = match shared.store.peers().await {
-        Ok(peers) => peers,
-        Err(e) => {
-            return vec![PeerSync {
-                endpoint_id: String::new(),
-                result: Err(e.into()),
-            }];
+    let mut report: Vec<PeerSync> = Vec::new();
+    // A sync can bring news of members this device did not know: dial them
+    // in the same round, until a pass learns of no one new.
+    loop {
+        let peers = match shared.store.peers().await {
+            Ok(peers) => peers,
+            Err(e) => {
+                report.push(PeerSync {
+                    endpoint_id: String::new(),
+                    result: Err(e.into()),
+                });
+                return report;
+            }
+        };
+        let fresh: Vec<Peer> = peers
+            .into_iter()
+            .filter(|peer| report.iter().all(|r| r.endpoint_id != peer.endpoint_id))
+            .collect();
+        if fresh.is_empty() {
+            return report;
         }
-    };
-    let mut report = Vec::with_capacity(peers.len());
-    for peer in peers {
-        let _running = shared.running();
-        let result = tokio::time::timeout(PEER_TIMEOUT, dial(endpoint, shared, &peer))
-            .await
-            .unwrap_or(Err(SyncError::Timeout));
-        shared.synced(&peer.endpoint_id, result.as_ref().map(|_| ()));
-        report.push(PeerSync {
-            endpoint_id: peer.endpoint_id,
-            result,
-        });
+        // All at once, so a member that is off costs one timeout, not one
+        // per member.
+        let pass = n0_future::join_all(fresh.into_iter().map(|peer| async move {
+            let _running = shared.running();
+            let result = tokio::time::timeout(PEER_TIMEOUT, dial(endpoint, shared, &peer))
+                .await
+                .unwrap_or(Err(SyncError::Timeout));
+            shared.synced(&peer.endpoint_id, result.as_ref().map(|_| ()));
+            PeerSync {
+                endpoint_id: peer.endpoint_id,
+                result,
+            }
+        }))
+        .await;
+        report.extend(pass);
     }
-    report
 }
 
 async fn dial(endpoint: &Endpoint, shared: &Shared, peer: &Peer) -> Result<Exchanged, SyncError> {
@@ -297,8 +318,21 @@ async fn dial(endpoint: &Endpoint, shared: &Shared, peer: &Peer) -> Result<Excha
         }
     })?;
     let result = async {
-        let (send, recv) = conn.open_bi().await.map_err(std::io::Error::from)?;
-        exchange(&shared.store, recv, send).await
+        let (mut send, recv) = conn.open_bi().await.map_err(std::io::Error::from)?;
+        let knock = Knock {
+            proof: proof(&shared.store.group_key().await?, &shared.me, &id),
+            name: shared.name.clone(),
+            relay: shared.home.as_ref().map(Url::to_string),
+        };
+        write_message(&mut send, &knock).await?;
+        exchange(
+            &shared.store,
+            &shared.me.to_string(),
+            &peer.endpoint_id,
+            recv,
+            send,
+        )
+        .await
     }
     .await;
     match result {
@@ -309,8 +343,8 @@ async fn dial(endpoint: &Endpoint, shared: &Shared, peer: &Peer) -> Result<Excha
             Ok(exchanged)
         }
         Err(e) => {
-            if let ExchangeError::Unconfirmed(done) = e {
-                // The store changed even though the peer did not confirm.
+            if let ExchangeError::Unconfirmed(done) | ExchangeError::Removed(done) = e {
+                // The store changed even though the sync did not finish.
                 shared.record(done);
             }
             Err(refusal(&conn).unwrap_or(e.into()))
@@ -388,9 +422,41 @@ impl Shared {
     }
 
     fn record(&self, exchanged: Exchanged) {
-        if exchanged.applied > 0 {
+        if exchanged.changed() > 0 {
             self.changes
-                .send_modify(|count| *count += exchanged.applied as u64);
+                .send_modify(|count| *count += exchanged.changed() as u64);
+        }
+    }
+
+    /// Whether `remote` may sync: a member here, or a device this one has not
+    /// heard of that holds the group key. A device removed here never may.
+    /// A device let in by its knock is saved as a member.
+    async fn admit(&self, remote: EndpointId, knock: &Knock) -> Result<bool, quiver_core::Error> {
+        let id = remote.to_string();
+        let known = self
+            .store
+            .members()
+            .await?
+            .into_iter()
+            .find(|member| member.endpoint_id == id);
+        match known {
+            Some(member) => Ok(!member.removed),
+            None => {
+                let key = self.store.group_key().await?;
+                if !verify(&key, &remote, &self.me, knock) {
+                    return Ok(false);
+                }
+                let relay = knock.relay.as_deref().and_then(|r| Url::parse(r).ok());
+                self.store
+                    .add_peer(&Peer {
+                        endpoint_id: id.clone(),
+                        name: clean_name(&knock.name),
+                        relay: clean_relay(relay),
+                    })
+                    .await?;
+                self.paired(&id);
+                Ok(true)
+            }
         }
     }
 }
@@ -411,25 +477,32 @@ struct Acceptor(Arc<Shared>);
 impl ProtocolHandler for Acceptor {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let shared = &self.0;
-        let remote = conn.remote_id().to_string();
-        let known = shared
-            .store
-            .peers()
+        let remote_id = conn.remote_id();
+        let remote = remote_id.to_string();
+        let (send, mut recv) = conn.accept_bi().await.map_err(AcceptError::from_err)?;
+        let knock: Knock = read_message(&mut recv)
             .await
-            .map_err(AcceptError::from_err)?
-            .iter()
-            .any(|peer| peer.endpoint_id == remote);
-        if !known {
+            .map_err(AcceptError::from_err)?;
+        let admitted = shared
+            .admit(remote_id, &knock)
+            .await
+            .map_err(AcceptError::from_err)?;
+        if !admitted {
             conn.close(VarInt::from_u32(REFUSED), b"unknown device");
             return Ok(());
         }
-        let (send, recv) = conn.accept_bi().await.map_err(AcceptError::from_err)?;
         let running = shared.running();
-        let exchanged = match exchange(&shared.store, recv, send).await {
+        let me = shared.me.to_string();
+        let exchanged = match exchange(&shared.store, &me, &remote, recv, send).await {
             Ok(done) => done,
             // The dialer closes once it has read our end, and that close can
             // arrive before the end of its own stream.
             Err(ExchangeError::Unconfirmed(done)) if closed_done(&conn) => done,
+            Err(ExchangeError::Removed(done)) => {
+                shared.record(done);
+                conn.close(VarInt::from_u32(REFUSED), b"removed device");
+                return Ok(());
+            }
             Err(e) => {
                 if let ExchangeError::Unconfirmed(done) = e {
                     shared.record(done);

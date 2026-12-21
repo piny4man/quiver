@@ -2,14 +2,18 @@
 //!
 //! Both sides run the same steps at once:
 //!
-//! 1. Send the version counters of every set, tombstones included, and read
+//! 1. Send the sync group's member list, removed devices included, and merge
+//!    the peer's. If either side now lists the other as removed, stop here:
+//!    a removed device gets neither the key nor any set.
+//! 2. Send the group key and keep the greater of the two.
+//! 3. Send the version counters of every set, tombstones included, and read
 //!    the peer's.
-//! 2. Send each set the peer lacks or has not seen every change of, and read
+//! 4. Send each set the peer lacks or has not seen every change of, and read
 //!    the peer's.
-//! 3. Merge what arrived. Changes made apart are combined; values both sides
+//! 5. Merge what arrived. Changes made apart are combined; values both sides
 //!    changed differently stay as conflicts until someone settles them.
-//! 4. Close the sending side and wait for the peer to close too. The peer
-//!    closes only after step 3, so once this returns both sides are done.
+//! 6. Close the sending side and wait for the peer to close too. The peer
+//!    closes only after step 5, so once this returns both sides are done.
 //!    If the connection drops here instead, the merge has already happened:
 //!    [`ExchangeError::Unconfirmed`] carries what it did.
 //!
@@ -19,7 +23,7 @@
 
 use std::collections::HashMap;
 
-use quiver_core::{Clock, Replica, Store};
+use quiver_core::{Clock, GroupKey, Replica, Store};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -28,9 +32,10 @@ use uuid::Uuid;
 /// The largest message accepted: far above any real set list.
 const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 
-/// The iroh protocol id for Quiver sync. Version 2 merges by version
-/// counters; builds that speak version 1 cannot connect to it.
-pub const ALPN: &[u8] = b"quiver/sync/2";
+/// The iroh protocol id for Quiver sync. Version 3 passes the sync group's
+/// member list and key first; builds that speak an older version cannot
+/// connect to it.
+pub const ALPN: &[u8] = b"quiver/sync/3";
 
 /// What one side of an exchange did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +46,16 @@ pub struct Exchanged {
     pub applied: usize,
     /// Sets from the peer that were invalid, such as an empty name.
     pub rejected: usize,
+    /// Member records from the peer that changed the local member list: a
+    /// device added to the group or removed from it.
+    pub members: usize,
+}
+
+impl Exchanged {
+    /// Whether the peer changed anything here that the app shows.
+    pub fn changed(&self) -> usize {
+        self.applied + self.members
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -53,15 +68,21 @@ pub enum ExchangeError {
     Decode(String),
     #[error("store error: {0}")]
     Store(#[from] quiver_core::Error),
+    /// One side lists the other as removed from the sync group.
+    #[error("the device was removed from the sync group")]
+    Removed(Exchanged),
     /// The sets were merged, but the connection dropped before the peer
     /// confirmed it was done too.
     #[error("the connection dropped before the device confirmed the sync")]
     Unconfirmed(Exchanged),
 }
 
-/// Runs one exchange with a peer over `recv` and `send`. See the module docs.
+/// Runs one exchange with a peer over `recv` and `send`. `me` and `remote`
+/// are the endpoint ids of this device and the peer. See the module docs.
 pub async fn exchange<R, W>(
     store: &Store,
+    me: &str,
+    remote: &str,
     mut recv: R,
     mut send: W,
 ) -> Result<Exchanged, ExchangeError>
@@ -69,6 +90,37 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let members = store.members().await?;
+    let (wrote, theirs) = tokio::join!(
+        write_message(&mut send, &members),
+        read_message::<_, Vec<serde_json::Value>>(&mut recv)
+    );
+    wrote?;
+    let theirs = crate::group::clean_members(theirs?);
+    let mut done = Exchanged {
+        members: store.merge_members(&theirs, me).await?,
+        ..Exchanged::default()
+    };
+    let removes_me = theirs.iter().any(|m| m.endpoint_id == me && m.removed);
+    let removed = store
+        .members()
+        .await?
+        .iter()
+        .any(|m| m.endpoint_id == remote && m.removed);
+    if removes_me || removed {
+        return Err(ExchangeError::Removed(done));
+    }
+
+    // Read after the merge: a key made for a removal goes only to devices
+    // that know of it.
+    let key = store.group_key().await?;
+    let (wrote, their_key) = tokio::join!(
+        write_message(&mut send, &key),
+        read_message::<_, GroupKey>(&mut recv)
+    );
+    wrote?;
+    store.merge_group_key(&their_key?).await?;
+
     let ours = store.clocks().await?;
     let (wrote, theirs) = tokio::join!(
         write_message(&mut send, &ours),
@@ -92,10 +144,7 @@ where
     );
     wrote?;
 
-    let mut done = Exchanged {
-        sent: outgoing.len(),
-        ..Exchanged::default()
-    };
+    done.sent = outgoing.len();
     for value in incoming? {
         let Some(replica) = serde_json::from_value::<Replica>(value)
             .ok()

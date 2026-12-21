@@ -59,6 +59,8 @@ Sync is off by default. While it is off, Quiver makes no network connections.
 
 To sync between your devices, run your own relay, enter it under **Settings → Sync** on each device, and pair the devices with a one-time ticket. See [Self-host a relay](docs/self-host-relay.md).
 
+Paired devices form a sync group. To add a device, pair it with any one member, and it syncs with every member from then on, even ones that were off while it paired. Removing a device under **Devices** removes it on every member.
+
 Devices don't need to be on at the same time. Edit a set on one device, then open another, and the next sync merges both. Changes to different parts of a set are combined: a tab added on each device keeps both tabs, and a rename on one device keeps a colour change made on the other. If two devices change the same thing differently, such as two different names, the set has a conflict. Each device shows its own version until you settle it once, in the app or with `quiver conflicts`. Every device then shows the version you chose. In the app, a set with a conflict is marked in the list. Press **Resolve** and pick **Keep mine**, **Keep theirs** or **Keep both**. Keep both saves the other device's version as a new set.
 
 ## Browsers
