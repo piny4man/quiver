@@ -16,8 +16,8 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::model::{
-    BrowserKind, DeviceId, LaunchSettings, LaunchTarget, NewTabSet, Peer, SyncSettings, TabEntry,
-    TabSet,
+    BrowserKind, DeviceId, GroupKey, LaunchSettings, LaunchTarget, Member, NewTabSet, Peer,
+    SyncSettings, TabEntry, TabSet,
 };
 use crate::replica::{Clock, Conflict, Keep, Replica};
 
@@ -63,6 +63,9 @@ pub struct Store {
     /// Keeps an in-memory database alive, see [`Store::open_in_memory`].
     _memory: Option<Arc<Keeper>>,
 }
+
+/// A `peers` row as `members` reads it: id, name, relay, version, removed.
+type MemberRow = (String, Option<String>, Option<String>, i64, bool);
 
 /// An idle connection to an in-memory database. SQLite drops such a database
 /// with its last connection, and sqlx closes a pooled connection whose query
@@ -291,34 +294,54 @@ impl Store {
         }
     }
 
-    /// The devices this one syncs with.
+    /// The devices this one syncs with: the group's members, removed ones
+    /// left out.
     pub async fn peers(&self) -> Result<Vec<Peer>> {
-        let rows: Vec<(String, Option<String>, Option<String>)> =
-            sqlx::query_as("SELECT endpoint_id, name, relay_url FROM peers ORDER BY endpoint_id")
-                .fetch_all(&self.pool)
-                .await?;
+        Ok(self
+            .members()
+            .await?
+            .into_iter()
+            .filter(|member| !member.removed)
+            .map(|member| Peer {
+                endpoint_id: member.endpoint_id,
+                name: member.name,
+                relay: member.relay,
+            })
+            .collect())
+    }
+
+    /// The group's member list as this device knows it, removed devices
+    /// included. What sync passes to the other members.
+    pub async fn members(&self) -> Result<Vec<Member>> {
+        let rows: Vec<MemberRow> = sqlx::query_as(
+            "SELECT endpoint_id, name, relay_url, version, removed FROM peers
+             ORDER BY endpoint_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter()
-            .map(|(endpoint_id, name, relay)| {
-                let relay = relay
-                    .map(|url| {
-                        Url::parse(&url).map_err(|e| Error::Corrupt(format!("peer relay: {e}")))
-                    })
-                    .transpose()?;
-                Ok(Peer {
+            .map(|(endpoint_id, name, relay, version, removed)| {
+                Ok(Member {
                     endpoint_id,
                     name,
-                    relay,
+                    relay: parse_relay(relay)?,
+                    version: version as u64,
+                    removed,
                 })
             })
             .collect()
     }
 
     /// Adds a peer, or updates its name and relay if it is already known.
+    /// Adding a removed device brings it back into the group.
     pub async fn add_peer(&self, peer: &Peer) -> Result<()> {
         sqlx::query(
             "INSERT INTO peers (endpoint_id, name, relay_url) VALUES (?, ?, ?)
              ON CONFLICT (endpoint_id) DO UPDATE SET
-                 name = excluded.name, relay_url = excluded.relay_url",
+                 name = excluded.name,
+                 relay_url = excluded.relay_url,
+                 version = CASE WHEN removed THEN version + 1 ELSE version END,
+                 removed = 0",
         )
         .bind(&peer.endpoint_id)
         .bind(&peer.name)
@@ -328,10 +351,10 @@ impl Store {
         Ok(())
     }
 
-    /// Sets the name this device shows for a peer. Returns whether the peer
-    /// was known.
+    /// Sets the name this device shows for a peer. The name stays on this
+    /// device. Returns whether the peer is a member.
     pub async fn rename_peer(&self, endpoint_id: &str, name: Option<&str>) -> Result<bool> {
-        let done = sqlx::query("UPDATE peers SET name = ? WHERE endpoint_id = ?")
+        let done = sqlx::query("UPDATE peers SET name = ? WHERE endpoint_id = ? AND NOT removed")
             .bind(name)
             .bind(endpoint_id)
             .execute(&self.pool)
@@ -339,13 +362,116 @@ impl Store {
         Ok(done.rows_affected() > 0)
     }
 
-    /// Returns whether the peer was known.
+    /// Removes a device from the group and changes the group key, so the
+    /// device cannot read what the group writes next. Returns whether the
+    /// device was a member.
     pub async fn remove_peer(&self, endpoint_id: &str) -> Result<bool> {
-        let done = sqlx::query("DELETE FROM peers WHERE endpoint_id = ?")
-            .bind(endpoint_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(done.rows_affected() > 0)
+        let mut tx = self.pool.begin().await?;
+        let done = sqlx::query(
+            "UPDATE peers SET removed = 1, version = version + 1
+             WHERE endpoint_id = ? AND NOT removed",
+        )
+        .bind(endpoint_id)
+        .execute(&mut *tx)
+        .await?;
+        let removed = done.rows_affected() > 0;
+        if removed {
+            rotate_group_key(&mut tx).await?;
+        }
+        tx.commit().await?;
+        Ok(removed)
+    }
+
+    /// Merges another member's list into this one, skipping this device's own
+    /// record (`me`). A record wins with a higher version, or at the same
+    /// version when it removes the device. A device's name changes only
+    /// where it is new. Learning of a removal changes the group key.
+    ///
+    /// Returns how many records changed here.
+    pub async fn merge_members(&self, members: &[Member], me: &str) -> Result<usize> {
+        let mut tx = self.pool.begin().await?;
+        let mut changed = 0;
+        let mut removals = false;
+        for member in members.iter().filter(|member| member.endpoint_id != me) {
+            let ours: Option<(i64, bool)> =
+                sqlx::query_as("SELECT version, removed FROM peers WHERE endpoint_id = ?")
+                    .bind(&member.endpoint_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let version = i64::try_from(member.version)
+                .map_err(|_| Error::Corrupt(format!("member version {}", member.version)))?;
+            let relay = member.relay.as_ref().map(Url::as_str);
+            match ours {
+                None => {
+                    sqlx::query(
+                        "INSERT INTO peers (endpoint_id, name, relay_url, version, removed)
+                         VALUES (?, ?, ?, ?, ?)",
+                    )
+                    .bind(&member.endpoint_id)
+                    .bind(&member.name)
+                    .bind(relay)
+                    .bind(version)
+                    .bind(member.removed)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                Some((our_version, our_removed))
+                    if version > our_version
+                        || (version == our_version && member.removed && !our_removed) =>
+                {
+                    sqlx::query(
+                        "UPDATE peers SET relay_url = ?, version = ?, removed = ?
+                         WHERE endpoint_id = ?",
+                    )
+                    .bind(relay)
+                    .bind(version)
+                    .bind(member.removed)
+                    .bind(&member.endpoint_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    removals |= member.removed && !our_removed;
+                }
+                Some(_) => continue,
+            }
+            changed += 1;
+        }
+        if removals {
+            rotate_group_key(&mut tx).await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    /// The key this device's sync group shares. Made the first time it is
+    /// asked for.
+    pub async fn group_key(&self) -> Result<GroupKey> {
+        let mut tx = self.pool.begin().await?;
+        let key = match load_group_key(&mut tx).await? {
+            Some(key) => key,
+            None => {
+                let key = GroupKey::generate(1);
+                save_group_key(&mut tx, &key).await?;
+                key
+            }
+        };
+        tx.commit().await?;
+        Ok(key)
+    }
+
+    /// Takes `other` if it beats this device's key: a higher epoch, or the
+    /// greater key at the same epoch, so every member ends with the same one.
+    /// Returns whether it was taken.
+    pub async fn merge_group_key(&self, other: &GroupKey) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let take = match load_group_key(&mut tx).await? {
+            Some(ours) => *other > ours,
+            None => true,
+        };
+        if take {
+            save_group_key(&mut tx, other).await?;
+        }
+        tx.commit().await?;
+        Ok(take)
     }
 
     /// This machine's launch settings. The `xdg-open` fallback is off when
@@ -622,6 +748,47 @@ fn now_millis() -> DateTime<Utc> {
 /// A stamp strictly after `previous`, even within the same millisecond.
 fn next_stamp(previous: DateTime<Utc>) -> DateTime<Utc> {
     now_millis().max(previous + chrono::Duration::milliseconds(1))
+}
+
+fn parse_relay(relay: Option<String>) -> Result<Option<Url>> {
+    relay
+        .map(|url| Url::parse(&url).map_err(|e| Error::Corrupt(format!("peer relay: {e}"))))
+        .transpose()
+}
+
+async fn load_group_key(conn: &mut SqliteConnection) -> Result<Option<GroupKey>> {
+    let row: Option<(i64, Vec<u8>)> = sqlx::query_as("SELECT epoch, key FROM group_key")
+        .fetch_optional(&mut *conn)
+        .await?;
+    row.map(|(epoch, key)| {
+        Ok(GroupKey {
+            epoch: epoch as u64,
+            key: key
+                .try_into()
+                .map_err(|_| Error::Corrupt("group key is not 32 bytes".into()))?,
+        })
+    })
+    .transpose()
+}
+
+async fn save_group_key(conn: &mut SqliteConnection, key: &GroupKey) -> Result<()> {
+    let epoch = i64::try_from(key.epoch)
+        .map_err(|_| Error::Corrupt(format!("group key epoch {}", key.epoch)))?;
+    sqlx::query(
+        "INSERT INTO group_key (id, epoch, key) VALUES (1, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET epoch = excluded.epoch, key = excluded.key",
+    )
+    .bind(epoch)
+    .bind(key.key.as_slice())
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Replaces the group key with a new one that beats every key seen so far.
+async fn rotate_group_key(conn: &mut SqliteConnection) -> Result<()> {
+    let epoch = load_group_key(conn).await?.map_or(0, |key| key.epoch);
+    save_group_key(conn, &GroupKey::generate(epoch + 1)).await
 }
 
 #[cfg(test)]

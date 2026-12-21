@@ -3,8 +3,9 @@
 //! The joining device dials the ticket's device on [`PAIR_ALPN`] and sends the
 //! ticket's secret with its own name and relay. If the secret matches an open
 //! invite, the inviting device saves the joiner as a peer, answers with its
-//! own name and forgets the invite. The joiner then saves the inviting device
-//! too. Both sync right after.
+//! own name, the sync group's member list and key, and forgets the invite.
+//! The joiner then saves the inviting device and every member it lists, so it
+//! joins the whole group at once. Both sync right after.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,16 +13,17 @@ use std::time::{Duration, Instant};
 use iroh::endpoint::{Connection, VarInt};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, RelayUrl};
-use quiver_core::Peer;
+use quiver_core::{GroupKey, Peer};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::exchange::{read_message, write_message};
+use crate::group::{clean_members, clean_name};
 use crate::service::{CLOSE_TIMEOUT, DONE, REFUSED, Shared, SyncError, refusal};
 use crate::ticket::{PairSecret, PairTicket};
 
-/// The iroh protocol id for pairing.
-pub const PAIR_ALPN: &[u8] = b"quiver/pair/1";
+/// The iroh protocol id for pairing. Version 2 hands over the sync group.
+pub const PAIR_ALPN: &[u8] = b"quiver/pair/2";
 
 /// How long a pairing ticket works.
 pub const INVITE_TTL: Duration = Duration::from_secs(10 * 60);
@@ -59,10 +61,11 @@ struct Hello {
 #[derive(Serialize, Deserialize)]
 struct Welcome {
     name: String,
+    /// The group's member list, removed devices included. Each record is
+    /// checked on its own, so one bad record does not spoil the rest.
+    members: Vec<serde_json::Value>,
+    key: GroupKey,
 }
-
-/// The longest device name kept, in characters.
-const MAX_NAME: usize = 64;
 
 impl Shared {
     /// Opens an invite that works once, for `ttl`.
@@ -95,13 +98,8 @@ fn same(a: &[u8; 16], b: &[u8; 16]) -> bool {
     a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
-/// A name another device sent, trimmed and capped; `None` when empty.
-fn clean_name(name: &str) -> Option<String> {
-    let name: String = name.trim().chars().take(MAX_NAME).collect();
-    (!name.is_empty()).then_some(name)
-}
-
-/// Dials the ticket's device, redeems the ticket and saves that device.
+/// Dials the ticket's device, redeems the ticket and saves that device and
+/// the rest of its group.
 pub(crate) async fn join(
     endpoint: &Endpoint,
     shared: &Shared,
@@ -148,7 +146,15 @@ pub(crate) async fn join(
         relay: ticket.relay.clone(),
     };
     shared.store.add_peer(&peer).await?;
-    shared.paired(&peer.endpoint_id);
+    let me = endpoint.id().to_string();
+    shared
+        .store
+        .merge_members(&clean_members(welcome.members), &me)
+        .await?;
+    shared.store.merge_group_key(&welcome.key).await?;
+    for member in shared.store.peers().await? {
+        shared.paired(&member.endpoint_id);
+    }
     Ok(peer)
 }
 
@@ -178,8 +184,16 @@ impl ProtocolHandler for Pairer {
             .await
             .map_err(AcceptError::from_err)?;
         shared.paired(&peer.endpoint_id);
+        let store_error = AcceptError::from_err;
+        let members = shared.store.members().await.map_err(store_error)?;
         let welcome = Welcome {
             name: shared.name.clone(),
+            members: members
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()
+                .map_err(AcceptError::from_err)?,
+            key: shared.store.group_key().await.map_err(store_error)?,
         };
         write_message(&mut send, &welcome)
             .await

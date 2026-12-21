@@ -6,6 +6,19 @@ The release workflow uses the section for the tagged version as the GitHub Relea
 
 ## [Unreleased]
 
+### Added
+
+- Paired devices form a sync group. Pair a new device with any one member, and it joins the whole group: it syncs with every member, including members that were off while it paired. Only the new device and the one you pair it with need to be on.
+- Every device lists every member under **Devices**.
+- The group shares a key that only members hold. A device that has not heard of a new member yet lets it sync when it proves it holds the key.
+
+### Changed
+
+- **Remove** under **Devices** now removes the device on every member and changes the group key, so the removed device can't sync or get new changes. Pairing it again brings it back.
+- Devices that were already paired form a group on their first sync after the update. You don't need to pair again.
+- Sync now reaches all members at once, so a member that is off no longer delays the others.
+- The sync protocol is now version 3 and pairing version 2. Update Quiver on every device: a device on an older version can't sync or pair with a newer one.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

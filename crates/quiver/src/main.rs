@@ -156,7 +156,8 @@ enum PeerCommands {
         #[arg(long)]
         relay: Option<String>,
     },
-    /// Stop syncing with a device.
+    /// Remove a device from the sync group, on every member, and change the
+    /// group key.
     Remove { endpoint_id: String },
     /// Sync with every device once and report how it went. Close the app
     /// first: both would use the same device id.

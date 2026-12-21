@@ -4,6 +4,7 @@
 //! network connections.
 
 pub mod exchange;
+mod group;
 pub mod host;
 pub mod key;
 pub mod pair;

@@ -5,8 +5,8 @@ pub mod replica;
 pub mod store;
 
 pub use model::{
-    BrowserKind, DeviceId, LaunchSettings, LaunchTarget, NewTabSet, Peer, SyncSettings, TabEntry,
-    TabSet,
+    BrowserKind, DeviceId, GroupKey, LaunchSettings, LaunchTarget, Member, NewTabSet, Peer,
+    SyncSettings, TabEntry, TabSet,
 };
 pub use replica::{Clock, Conflict, Dot, Keep, Replica};
 pub use store::{Error, SetConflicts, Store};

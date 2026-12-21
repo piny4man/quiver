@@ -1,6 +1,7 @@
 //! The sync exchange between two stores, over an in-memory pipe.
 
-use quiver_core::{Conflict, Keep, NewTabSet, Replica, Store, TabEntry, TabSet};
+use iroh::SecretKey;
+use quiver_core::{Conflict, GroupKey, Keep, NewTabSet, Peer, Replica, Store, TabEntry, TabSet};
 use quiver_sync::{ALPN, ExchangeError, Exchanged, exchange};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -23,17 +24,32 @@ async fn create(store: &Store, name: &str) -> TabSet {
         .unwrap()
 }
 
+/// The endpoint ids the plain tests run as. Only member records need real ids.
+const A: &str = "a";
+const B: &str = "b";
+
+fn new_id() -> String {
+    SecretKey::generate().public().to_string()
+}
+
 /// Runs both sides of one exchange.
 async fn sync(a: &Store, b: &Store) -> (Exchanged, Exchanged) {
+    let (on_a, on_b) = sync_as((a, A), (b, B)).await;
+    (on_a.unwrap(), on_b.unwrap())
+}
+
+type Outcome = Result<Exchanged, ExchangeError>;
+
+async fn sync_as((a, a_id): (&Store, &str), (b, b_id): (&Store, &str)) -> (Outcome, Outcome) {
     let (left, right) = duplex(64 * 1024);
     let (left_recv, left_send) = split(left);
     let (right_recv, right_send) = split(right);
 
     let (a_result, b_result) = tokio::join!(
-        exchange(a, left_recv, left_send),
-        exchange(b, right_recv, right_send)
+        exchange(a, a_id, b_id, left_recv, left_send),
+        exchange(b, b_id, a_id, right_recv, right_send)
     );
-    (a_result.unwrap(), b_result.unwrap())
+    (a_result, b_result)
 }
 
 /// The merge state of every set, tombstones included, in id order.
@@ -57,8 +73,8 @@ async fn shown(store: &Store) -> Vec<TabSet> {
 }
 
 #[test]
-fn the_protocol_says_it_merges_by_version_counters() {
-    assert_eq!(ALPN, b"quiver/sync/2");
+fn the_protocol_says_it_passes_the_group_first() {
+    assert_eq!(ALPN, b"quiver/sync/3");
 }
 
 #[tokio::test]
@@ -74,7 +90,8 @@ async fn each_side_gets_the_sets_it_lacks() {
         Exchanged {
             sent: 1,
             applied: 1,
-            rejected: 0
+            rejected: 0,
+            members: 0,
         }
     );
     assert_eq!(
@@ -82,7 +99,8 @@ async fn each_side_gets_the_sets_it_lacks() {
         Exchanged {
             sent: 1,
             applied: 1,
-            rejected: 0
+            rejected: 0,
+            members: 0,
         }
     );
     assert_eq!(shown(&a).await, shown(&b).await);
@@ -184,7 +202,7 @@ async fn a_huge_frame_is_refused() {
         right.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
         right
     };
-    let (result, _right) = tokio::join!(exchange(&a, left_recv, left_send), peer);
+    let (result, _right) = tokio::join!(exchange(&a, A, B, left_recv, left_send), peer);
 
     assert!(
         matches!(result, Err(ExchangeError::TooLarge(_))),
@@ -203,7 +221,7 @@ async fn garbage_is_an_error_not_a_panic() {
         right.write_all(b"nope!").await.unwrap();
         right
     };
-    let (result, _right) = tokio::join!(exchange(&a, left_recv, left_send), peer);
+    let (result, _right) = tokio::join!(exchange(&a, A, B, left_recv, left_send), peer);
 
     assert!(
         matches!(result, Err(ExchangeError::Decode(_))),
@@ -220,8 +238,10 @@ async fn one_bad_set_is_rejected_and_the_rest_still_merge() {
 
     let (left, mut right) = duplex(64 * 1024);
     let (left_recv, left_send) = split(left);
+    let key = serde_json::to_vec(&GroupKey::generate(1)).unwrap();
     let peer = async {
-        for frame in [&b"[]"[..], &sets] {
+        // Members, key, clocks, sets.
+        for frame in [&b"[]"[..], &key, b"[]", &sets] {
             right
                 .write_all(&(frame.len() as u32).to_be_bytes())
                 .await
@@ -231,7 +251,7 @@ async fn one_bad_set_is_rejected_and_the_rest_still_merge() {
         right.shutdown().await.unwrap();
         right
     };
-    let (result, _right) = tokio::join!(exchange(&a, left_recv, left_send), peer);
+    let (result, _right) = tokio::join!(exchange(&a, A, B, left_recv, left_send), peer);
 
     assert_eq!(
         result.unwrap(),
@@ -239,6 +259,7 @@ async fn one_bad_set_is_rejected_and_the_rest_still_merge() {
             sent: 0,
             applied: 1,
             rejected: 1,
+            members: 0,
         }
     );
     assert_eq!(a.get(good.id).await.unwrap().unwrap().name, "Good");
@@ -337,8 +358,8 @@ async fn a_cut_after_the_merge_keeps_what_was_applied() {
     let (right_recv, right_send) = split(right);
 
     let (a_result, b_result) = tokio::join!(
-        exchange(&a, CutAtEnd(left_recv), left_send),
-        exchange(&b, right_recv, right_send)
+        exchange(&a, A, B, CutAtEnd(left_recv), left_send),
+        exchange(&b, B, A, right_recv, right_send)
     );
 
     b_result.unwrap();
@@ -347,4 +368,81 @@ async fn a_cut_after_the_merge_keeps_what_was_applied() {
     };
     assert_eq!(done.applied, 1);
     assert_eq!(everything(&a).await.len(), 1);
+}
+
+async fn member(store: &Store, id: &str, name: &str) {
+    store
+        .add_peer(&Peer {
+            endpoint_id: id.into(),
+            name: Some(name.into()),
+            relay: None,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_member_list_and_key_pass_both_ways() {
+    let (a, b) = (store().await, store().await);
+    let (a_id, b_id, c_id) = (new_id(), new_id(), new_id());
+    member(&a, &b_id, "B").await;
+    member(&a, &c_id, "C").await;
+    member(&b, &a_id, "A").await;
+
+    let (on_a, on_b) = sync_as((&a, &a_id), (&b, &b_id)).await;
+
+    assert_eq!(on_a.unwrap().members, 0);
+    assert_eq!(on_b.unwrap().members, 1, "B learns of C, not of itself");
+    let on_b: Vec<_> = b.peers().await.unwrap();
+    assert_eq!(on_b.len(), 2);
+    assert!(on_b.iter().any(|p| p.endpoint_id == c_id));
+    assert_eq!(a.group_key().await.unwrap(), b.group_key().await.unwrap());
+}
+
+#[tokio::test]
+async fn a_removed_device_gets_neither_the_key_nor_any_set() {
+    let (a, b) = (store().await, store().await);
+    let (a_id, b_id) = (new_id(), new_id());
+    member(&a, &b_id, "B").await;
+    member(&b, &a_id, "A").await;
+    a.remove_peer(&b_id).await.unwrap();
+    create(&a, "Secret").await;
+    let b_key = b.group_key().await.unwrap();
+
+    let (on_a, on_b) = sync_as((&a, &a_id), (&b, &b_id)).await;
+
+    assert!(matches!(on_a, Err(ExchangeError::Removed(_))), "{on_a:?}");
+    assert!(matches!(on_b, Err(ExchangeError::Removed(_))), "{on_b:?}");
+    assert!(b.list().await.unwrap().is_empty());
+    assert_eq!(b.group_key().await.unwrap(), b_key);
+    assert_ne!(a.group_key().await.unwrap(), b_key);
+}
+
+#[tokio::test]
+async fn a_removal_learned_mid_exchange_stops_it_before_the_key() {
+    let (a, b) = (store().await, store().await);
+    let (a_id, b_id, c_id) = (new_id(), new_id(), new_id());
+    // B removed C; A still lists C and is the one C is syncing with.
+    member(&b, &c_id, "C").await;
+    member(&b, &a_id, "A").await;
+    b.remove_peer(&c_id).await.unwrap();
+    member(&a, &c_id, "C").await;
+    let a_key = a.group_key().await.unwrap();
+
+    let (on_a, on_b) = sync_as((&a, &a_id), (&b, &b_id)).await;
+    on_a.unwrap();
+    on_b.unwrap();
+
+    assert!(
+        a.peers()
+            .await
+            .unwrap()
+            .iter()
+            .all(|p| p.endpoint_id != c_id)
+    );
+    assert_ne!(
+        a.group_key().await.unwrap(),
+        a_key,
+        "A made or took a new key"
+    );
 }

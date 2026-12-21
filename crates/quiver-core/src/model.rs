@@ -122,6 +122,49 @@ pub struct Peer {
     pub relay: Option<Url>,
 }
 
+/// A device's record in the sync group's member list, as members pass it on.
+///
+/// The record with the higher `version` wins. At the same version a removal
+/// wins, so a device removed on one member cannot come back from another
+/// member's older list.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Member {
+    pub endpoint_id: String,
+    /// The name the sender shows. Used only for a device not yet known here.
+    pub name: Option<String>,
+    pub relay: Option<Url>,
+    pub version: u64,
+    pub removed: bool,
+}
+
+/// The key every member of a sync group shares. Neither the relay nor the
+/// change queue sees it.
+///
+/// Members keep the greatest key by `(epoch, key)`. Removing a member makes a
+/// new key with a higher epoch, which the removed device never receives.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct GroupKey {
+    pub epoch: u64,
+    pub key: [u8; 32],
+}
+
+impl GroupKey {
+    /// A new random key for `epoch`.
+    pub fn generate(epoch: u64) -> Self {
+        let mut key = [0; 32];
+        getrandom::fill(&mut key).expect("the system has a random source");
+        Self { epoch, key }
+    }
+}
+
+impl fmt::Debug for GroupKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupKey")
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Input for [`crate::Store::create`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewTabSet {

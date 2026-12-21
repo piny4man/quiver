@@ -14,6 +14,7 @@ quiver-app = { path = "crates/quiver-app" }
 quiver-core = { path = "crates/quiver-core" }
 quiver-launch = { path = "crates/quiver-launch" }
 quiver-sync = { path = "crates/quiver-sync" }
+blake3 = "1.8.9"
 chrono = "0.4.46"
 clap = { version = "4.6.10", features = ["derive"] }
 data-encoding = "2.11.1"

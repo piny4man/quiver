@@ -123,7 +123,8 @@ pub trait Backend {
     fn join(&self, ticket: &str) -> PairFuture;
     /// Names a paired device; `None` clears the name.
     fn rename_device(&self, id: &str, name: Option<&str>) -> Result<(), String>;
-    /// Stops syncing with a device. It has to pair again to come back.
+    /// Removes a device from the sync group, on every member. It has to pair
+    /// again to come back.
     fn remove_device(&self, id: &str) -> Result<(), String>;
     /// Puts `text` on the system clipboard.
     fn copy(&self, text: String) -> Result<(), String>;
@@ -385,12 +386,14 @@ impl Backend for StoreBackend {
         renamed.then_some(()).ok_or_else(|| NOT_PAIRED.into())
     }
 
+    /// Removes the device from the sync group. The nudge passes the removal
+    /// and the new group key on to the other members.
     fn remove_device(&self, id: &str) -> Result<(), String> {
         let removed = self
             .runtime
             .block_on(self.store.remove_peer(id))
             .map_err(|e| e.to_string())?;
-        removed.then_some(()).ok_or_else(|| NOT_PAIRED.into())
+        self.changed(removed.then_some(()).ok_or_else(|| NOT_PAIRED.into()))
     }
 
     fn copy(&self, text: String) -> Result<(), String> {
