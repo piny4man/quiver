@@ -6,6 +6,8 @@ The release workflow uses the section for the tagged version as the GitHub Relea
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
 ### Added
 
 - Sync merges sets. Devices no longer need to be on together: edit sets on one device, then open another, and the next sync combines both. Tabs added on each device are all kept, and changes to different parts of a set, such as a rename and a colour, are combined.
@@ -69,7 +71,8 @@ First release.
 - Optional sync between your devices over your own relay, with one-time pairing tickets. The relay token is kept in the system keyring.
 - Linux builds for x86_64 and aarch64, with a one-line installer.
 
-[Unreleased]: https://github.com/piny4man/quiver/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/piny4man/quiver/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/piny4man/quiver/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/piny4man/quiver/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/piny4man/quiver/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/piny4man/quiver/releases/tag/v0.1.0
